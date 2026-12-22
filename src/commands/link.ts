@@ -1,22 +1,25 @@
 import type { CommandModule } from 'yargs'
-import { join } from 'path'
+import pc from 'picocolors'
 import { logger } from '../utils/logger'
-import { readConfig, writeConfig, markToolLinked } from '../core/config'
-import { getToolById, isValidToolId } from '../core/registry'
-import { createSymlink } from '../core/symlink'
-import { pathExists, ensureDir } from '../utils/fs'
+import { writeConfig, markToolLinked } from '../core/config'
+import { isKnownToolId } from '../core/registry'
+import { planLinks, applyLinkPlan } from '../core/link-planner'
+import { compileProject } from '../core/compiler'
+import type { LinkMode } from '../core/symlink'
+import { withProject, type GlobalFlags } from '../utils/command'
 
-interface LinkArgs {
+interface LinkArgs extends GlobalFlags {
   tools?: string[]
   'dry-run'?: boolean
   force?: boolean
   backup?: boolean
-  'no-backup'?: boolean
+  build?: boolean
+  mode?: LinkMode
 }
 
 export const linkCommand: CommandModule<{}, LinkArgs> = {
   command: 'link [tools..]',
-  describe: 'Create symlinks for one or all tools',
+  describe: 'Create links for one or all tools',
   builder: (yargs) =>
     yargs
       .positional('tools', {
@@ -31,116 +34,125 @@ export const linkCommand: CommandModule<{}, LinkArgs> = {
       .option('force', {
         alias: 'f',
         type: 'boolean',
-        description: 'Overwrite existing files/dirs (backs up first)',
+        description: 'Overwrite existing files/dirs (backs up first unless --no-backup)',
       })
       .option('backup', {
         type: 'boolean',
-        description: 'Create .bak copies before overwriting',
         default: true,
+        description: 'Create .dotai.bak copies before overwriting (use --no-backup to skip)',
       })
-      .option('no-backup', {
+      .option('mode', {
+        type: 'string',
+        choices: ['auto', 'symlink', 'copy'] as const,
+        description: 'Override configured link mode (auto, symlink, copy)',
+      })
+      .option('build', {
         type: 'boolean',
-        description: 'Skip backup when using --force',
+        default: true,
+        description: 'Compile canonical commands/rules before linking (use --no-build to skip)',
       }),
 
-  handler: async (argv) => {
-    try {
-      const projectRoot = process.cwd()
-      const config = await readConfig(projectRoot)
+  handler: withProject<LinkArgs>('Link', async ({ projectRoot, config, aiPath }, argv) => {
+    const dryRun = Boolean(argv['dry-run'])
+    const force = Boolean(argv.force)
+    const backup = argv.backup !== false
+    const mode: LinkMode = argv.mode || config.linkMode || 'auto'
+    const toolIds = argv.tools && argv.tools.length > 0 ? argv.tools : config.tools
 
-      if (!config) {
-        logger.error('No .dotai.json found. Run `dotai init` first.')
+    for (const id of toolIds) {
+      if (!isKnownToolId(id, config.customTools)) {
+        logger.error(`Unknown tool: ${id}. Use \`dotai list --all\` to see available tools.`)
         process.exit(1)
-        return
       }
+    }
 
-      const dryRun = argv['dry-run'] || false
-      const force = argv.force || false
-      const backup = argv['no-backup'] ? false : argv.backup !== false
+    if (!dryRun && argv.build !== false) {
+      await compileProject(aiPath, config.tools)
+    }
 
-      const toolIds = argv.tools && argv.tools.length > 0 ? argv.tools : config.tools
+    logger.title('dotai link')
+    logger.newline()
 
-      // Validate tool IDs
-      for (const id of toolIds) {
-        if (!isValidToolId(id)) {
-          logger.error(`Unknown tool: ${id}. Use \`dotai list --all\` to see available tools.`)
-          process.exit(1)
-          return
-        }
+    const plan = planLinks(projectRoot, config, toolIds)
+    const applied = await applyLinkPlan(plan, { force, backup, dryRun, mode })
+
+    let linkedCount = 0
+    let skippedCount = 0
+    let errorCount = 0
+    const toolOk = new Map<string, boolean>()
+    const toolFailed = new Map<string, boolean>()
+
+    for (const { link, result } of applied) {
+      const badge =
+        result.strategy && result.strategy !== 'symlink' && result.strategy !== 'junction'
+          ? pc.dim(` (${result.strategy})`)
+          : ''
+
+      switch (result.status) {
+        case 'created':
+        case 'backed-up-and-created':
+          logger.success(`${link.relTarget} → ${link.relSource}${badge}`)
+          linkedCount++
+          for (const o of link.owners) toolOk.set(o, true)
+          break
+        case 'already-linked':
+          logger.dim(`${link.relTarget} (already linked${result.strategy ? `, ${result.strategy}` : ''})`)
+          linkedCount++
+          for (const o of link.owners) toolOk.set(o, true)
+          break
+        case 'dry-run':
+          logger.info(`[DRY RUN] ${link.relTarget} → ${link.relSource}`)
+          linkedCount++
+          break
+        case 'skipped':
+          logger.warn(`${link.relTarget}: ${result.message}`)
+          skippedCount++
+          if (link.required) for (const o of link.owners) toolFailed.set(o, true)
+          break
+        case 'error':
+          logger.error(`${link.relTarget}: ${result.message}`, 'windows-symlinks')
+          errorCount++
+          for (const o of link.owners) toolFailed.set(o, true)
+          break
       }
+    }
 
-      logger.title('dotai link')
-      logger.newline()
-
-      let linkedCount = 0
-      let skippedCount = 0
-      let errorCount = 0
-
+    if (!dryRun) {
       for (const toolId of toolIds) {
-        const tool = getToolById(toolId)
-        if (!tool) continue
-
-        const aiPath = join(projectRoot, config.aiDir)
-
-        for (const link of tool.links) {
-          const source = join(aiPath, link.source)
-          const target = join(projectRoot, link.target)
-
-          // Only link if source exists or is required
-          if (!link.required && !(await pathExists(source))) {
-            continue
-          }
-
-          // Ensure parent directories exist
-          const targetDir = join(target, '..')
-          if (!(await pathExists(targetDir))) {
-            if (!dryRun) {
-              await ensureDir(targetDir)
-            }
-          }
-
-          const result = await createSymlink(source, target, { force, backup, dryRun })
-
-          switch (result.status) {
-            case 'created':
-            case 'backed-up-and-created':
-              logger.success(`${link.target} → ${config.aiDir}/${link.source}`)
-              linkedCount++
-              break
-            case 'already-linked':
-              logger.dim(`${link.target} (already linked)`)
-              linkedCount++
-              break
-            case 'dry-run':
-              logger.info(`[DRY RUN] ${link.target} → ${config.aiDir}/${link.source}`)
-              linkedCount++
-              break
-            case 'skipped':
-              logger.warn(`${link.target}: ${result.message}`)
-              skippedCount++
-              break
-            case 'error':
-              logger.error(`${link.target}: ${result.message}`)
-              errorCount++
-              break
-          }
-        }
-
-        if (!dryRun) {
+        if (toolOk.get(toolId) && !toolFailed.get(toolId)) {
           markToolLinked(config, toolId)
         }
       }
+      await writeConfig(projectRoot, config)
+    }
 
-      if (!dryRun) {
-        await writeConfig(projectRoot, config)
-      }
-
+    if (argv.json) {
+      console.log(
+        JSON.stringify(
+          {
+            linked: linkedCount,
+            skipped: skippedCount,
+            errors: errorCount,
+            results: applied.map(({ link, result }) => ({
+              target: link.relTarget,
+              source: link.relSource,
+              owners: link.owners,
+              status: result.status,
+              strategy: result.strategy,
+              message: result.message,
+            })),
+          },
+          null,
+          2
+        )
+      )
+    } else {
       logger.newline()
       logger.dim(`${linkedCount} linked  ${skippedCount} skipped  ${errorCount} errors`)
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err)
-      logger.error(`Link failed: ${message}`)
+    }
+
+    if (errorCount > 0) {
       process.exit(1)
     }
-  },
+  }),
 }

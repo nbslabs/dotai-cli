@@ -1,10 +1,11 @@
-import { access, mkdir, readFile, writeFile, lstat, readlink, readdir, constants } from 'fs/promises'
-import { dirname, join } from 'path'
+import { access, mkdir, readFile, writeFile, lstat, stat, readdir, constants } from 'fs/promises'
+import { createHash } from 'crypto'
+import { dirname, join, relative } from 'path'
 
 export async function fileExists(filePath: string): Promise<boolean> {
   try {
-    const stat = await lstat(filePath)
-    return stat.isFile() || stat.isSymbolicLink()
+    const s = await lstat(filePath)
+    return s.isFile() || s.isSymbolicLink()
   } catch {
     return false
   }
@@ -12,8 +13,8 @@ export async function fileExists(filePath: string): Promise<boolean> {
 
 export async function dirExists(dirPath: string): Promise<boolean> {
   try {
-    const stat = await lstat(dirPath)
-    return stat.isDirectory()
+    const s = await lstat(dirPath)
+    return s.isDirectory()
   } catch {
     return false
   }
@@ -59,28 +60,40 @@ export async function writeTextFile(filePath: string, content: string): Promise<
 
 export async function isSymbolicLink(filePath: string): Promise<boolean> {
   try {
-    const stat = await lstat(filePath)
-    return stat.isSymbolicLink()
+    const s = await lstat(filePath)
+    return s.isSymbolicLink()
   } catch {
     return false
   }
 }
 
-export async function getSymlinkTarget(filePath: string): Promise<string | null> {
+/**
+ * Returns true if both paths are non-symlink files sharing the exact same inode (hardlink).
+ */
+export async function isSameFile(a: string, b: string): Promise<boolean> {
   try {
-    return await readlink(filePath)
-  } catch {
-    return null
-  }
-}
-
-export async function hasWriteAccess(dirPath: string): Promise<boolean> {
-  try {
-    await access(dirPath, constants.W_OK)
-    return true
+    const [la, lb] = await Promise.all([lstat(a), lstat(b)])
+    if (la.isSymbolicLink() || lb.isSymbolicLink()) return false
+    if (!la.isFile() || !lb.isFile()) return false
+    const [sa, sb] = await Promise.all([stat(a), stat(b)])
+    return sa.ino !== 0 && sa.ino === sb.ino && sa.dev === sb.dev && sa.nlink > 1
   } catch {
     return false
   }
+}
+
+/**
+ * Compute SHA-256 hex digest of UTF-8 content (normalized line endings).
+ */
+export function sha256(content: string): string {
+  return createHash('sha256').update(content.replace(/\r\n/g, '\n'), 'utf-8').digest('hex')
+}
+
+/**
+ * Compute a display-friendly relative path with forward slashes on all platforms.
+ */
+export function normalizeRelPath(from: string, to: string): string {
+  return relative(from, to).replace(/\\/g, '/')
 }
 
 /**

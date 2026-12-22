@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdtemp, rm, readFile, readdir } from 'fs/promises'
+import { mkdtemp, rm, readFile, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { scaffoldAiDir, updateGitignore } from '../src/core/scaffold'
+import { scaffoldAiDir, updateGitignore, getTemplateContent } from '../src/core/scaffold'
+import { readManifest } from '../src/core/manifest'
 import { pathExists } from '../src/utils/fs'
 
 describe('scaffold', () => {
@@ -17,7 +18,7 @@ describe('scaffold', () => {
   })
 
   describe('scaffoldAiDir', () => {
-    it('creates .ai/ directory structure', async () => {
+    it('creates .ai/ directory structure and hash manifest', async () => {
       await scaffoldAiDir(tmpDir, {
         projectName: 'TestProject',
         projectDescription: 'A test project',
@@ -28,10 +29,59 @@ describe('scaffold', () => {
       const aiPath = join(tmpDir, '.ai')
       expect(await pathExists(aiPath)).toBe(true)
       expect(await pathExists(join(aiPath, 'AI.md'))).toBe(true)
-
-
       expect(await pathExists(join(aiPath, 'rules', 'general.md'))).toBe(true)
       expect(await pathExists(join(aiPath, 'rules', 'security.md'))).toBe(true)
+
+      const manifest = await readManifest(aiPath)
+      expect(manifest).not.toBeNull()
+      expect(manifest!.files['AI.md']).toBeTruthy()
+    })
+
+    it('writes nothing when dryRun is true', async () => {
+      const files = await scaffoldAiDir(tmpDir, {
+        projectName: 'DryProject',
+        projectDescription: '',
+        aiDir: '.ai',
+        tools: ['claude', 'gemini'],
+        dryRun: true,
+      })
+
+      expect(files.length).toBeGreaterThan(0)
+      expect(await pathExists(join(tmpDir, '.ai'))).toBe(false)
+    })
+
+    it('produces valid portable JSON for all settings templates even with Windows paths', async () => {
+      const winVars = {
+        projectName: 'WinProj',
+        projectDescription: '',
+        projectRoot: 'C:\\Users\\Developer\\AppData\\Local\\project',
+      }
+
+      for (const tpl of [
+        'settings-claude.json',
+        'settings-claude-mcp.json',
+        'settings-gemini.json',
+        'settings-copilot-mcp.json',
+      ]) {
+        const raw = getTemplateContent(tpl, winVars)
+        const parsed = JSON.parse(raw)
+        expect(parsed).toBeTypeOf('object')
+        // No hardcoded local Windows paths leaked into committed templates
+        expect(raw).not.toContain('C:\\Users')
+      }
+
+      const geminiMcp = JSON.parse(getTemplateContent('settings-gemini.json', winVars))
+      expect(geminiMcp.mcpServers['dotai-knowledge'].args).toContain('@nbslabs/dotai')
+
+      const copilotMcp = JSON.parse(getTemplateContent('settings-copilot-mcp.json', winVars))
+      expect(copilotMcp.servers['dotai-knowledge'].args).toContain('@nbslabs/dotai')
+    })
+
+    it('uses valid top-level TOML schema for Gemini /learn command', () => {
+      const toml = getTemplateContent('learn.toml', { projectName: 'P', projectDescription: '' })
+      expect(toml).toMatch(/^description\s*=/m)
+      expect(toml).toMatch(/^prompt\s*=/m)
+      expect(toml).not.toContain('[command.instructions]')
     })
 
     it('substitutes project name in templates', async () => {
@@ -47,20 +97,7 @@ describe('scaffold', () => {
       expect(content).toContain('My awesome app')
     })
 
-    it('only creates tool-specific files for enabled tools', async () => {
-      await scaffoldAiDir(tmpDir, {
-        projectName: 'TestProject',
-        projectDescription: '',
-        aiDir: '.ai',
-        tools: ['claude'],
-      })
-
-      expect(await pathExists(join(tmpDir, '.ai', 'AI.md'))).toBe(true)
-
-    })
-
     it('does not overwrite existing files', async () => {
-      // First scaffolding
       await scaffoldAiDir(tmpDir, {
         projectName: 'First',
         projectDescription: '',
@@ -68,7 +105,6 @@ describe('scaffold', () => {
         tools: ['claude'],
       })
 
-      // Second scaffolding
       await scaffoldAiDir(tmpDir, {
         projectName: 'Second',
         projectDescription: '',
@@ -119,7 +155,6 @@ describe('scaffold', () => {
     })
 
     it('appends to existing .gitignore', async () => {
-      const { writeFile } = await import('fs/promises')
       await writeFile(join(tmpDir, '.gitignore'), 'node_modules/\n')
 
       const count = await updateGitignore(tmpDir, ['.claude/'])
@@ -131,7 +166,6 @@ describe('scaffold', () => {
     })
 
     it('does not duplicate entries', async () => {
-      const { writeFile } = await import('fs/promises')
       await writeFile(join(tmpDir, '.gitignore'), '.claude/\n')
 
       const count = await updateGitignore(tmpDir, ['.claude/'])

@@ -1,0 +1,8 @@
+description = "Persist a codebase discovery to .ai/knowledge/"
+prompt = """
+Persist the following discovery to .ai/knowledge/ using the `knowledge_append` MCP tool (or by editing .ai/knowledge/gotchas.md or patterns.md directly):
+
+{{args}}
+
+Keep the entry specific (include file/function names and WHY), concise (under 3 sentences), and avoid duplicating existing knowledge.
+"""

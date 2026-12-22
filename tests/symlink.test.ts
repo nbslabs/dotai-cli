@@ -16,22 +16,26 @@ describe('symlink', () => {
   })
 
   describe('createSymlink', () => {
-    it('creates a file symlink', async () => {
+    it('links a file (symlink or Windows hardlink fallback)', async () => {
       const source = join(tmpDir, 'source.txt')
       const target = join(tmpDir, 'target.txt')
       await writeFile(source, 'hello')
 
       const result = await createSymlink(source, target)
       expect(result.status).toBe('created')
-
-      const stat = await lstat(target)
-      expect(stat.isSymbolicLink()).toBe(true)
+      expect(['symlink', 'hardlink', 'copy']).toContain(result.strategy)
 
       const content = await readFile(target, 'utf-8')
       expect(content).toBe('hello')
+
+      // Edits to source reflect in target when symlink or hardlink
+      if (result.strategy === 'symlink' || result.strategy === 'hardlink') {
+        await writeFile(source, 'updated')
+        expect(await readFile(target, 'utf-8')).toBe('updated')
+      }
     })
 
-    it('creates a directory symlink', async () => {
+    it('creates a directory symlink / junction', async () => {
       const sourceDir = join(tmpDir, 'source-dir')
       const targetDir = join(tmpDir, 'target-dir')
       await mkdir(sourceDir)
@@ -44,7 +48,7 @@ describe('symlink', () => {
       expect(stat.isSymbolicLink()).toBe(true)
     })
 
-    it('detects already-linked symlinks', async () => {
+    it('detects already-linked files', async () => {
       const source = join(tmpDir, 'source.txt')
       const target = join(tmpDir, 'target.txt')
       await writeFile(source, 'hello')
@@ -63,7 +67,6 @@ describe('symlink', () => {
       const result = await createSymlink(source, target, { force: false })
       expect(result.status).toBe('skipped')
 
-      // Original file should be untouched
       const content = await readFile(target, 'utf-8')
       expect(content).toBe('existing content')
     })
@@ -77,11 +80,9 @@ describe('symlink', () => {
       const result = await createSymlink(source, target, { force: true, backup: true })
       expect(result.status).toBe('backed-up-and-created')
 
-      // Backup should exist
       const backup = await readFile(`${target}.dotai.bak`, 'utf-8')
       expect(backup).toBe('existing content')
 
-      // Symlink should point to source
       const content = await readFile(target, 'utf-8')
       expect(content).toBe('source content')
     })
@@ -103,45 +104,63 @@ describe('symlink', () => {
       const result = await createSymlink(source, target, { dryRun: true })
       expect(result.status).toBe('dry-run')
 
-      // Target should not exist
       const exists = await lstat(target).catch(() => null)
       expect(exists).toBeNull()
     })
 
-    it('uses relative paths for portability', async () => {
+    it('supports explicit copy mode and detects stale copies', async () => {
+      const source = join(tmpDir, 'source.txt')
+      const target = join(tmpDir, 'target.txt')
+      await writeFile(source, 'v1')
+
+      const created = await createSymlink(source, target, { mode: 'copy' })
+      expect(created.status).toBe('created')
+      expect(created.strategy).toBe('copy')
+
+      const verifiedOk = await verifySymlink(target, source, { mode: 'copy' })
+      expect(verifiedOk.status).toBe('valid')
+
+      await writeFile(source, 'v2')
+      const verifiedStale = await verifySymlink(target, source, { mode: 'copy' })
+      expect(verifiedStale.status).toBe('stale-copy')
+    })
+
+    it('uses relative paths for symlinks when symlink strategy is active', async () => {
       const source = join(tmpDir, 'ai', 'file.txt')
       const target = join(tmpDir, 'link.txt')
       await mkdir(join(tmpDir, 'ai'))
       await writeFile(source, 'hello')
 
-      await createSymlink(source, target)
-      const linkTarget = await readlink(target)
-      expect(linkTarget).toBe(join('ai', 'file.txt'))
+      const res = await createSymlink(source, target)
+      expect(res.status).toBe('created')
+      if (res.strategy === 'symlink') {
+        const linkTarget = await readlink(target)
+        expect(linkTarget).toBe(join('ai', 'file.txt'))
+      }
     })
   })
 
   describe('removeSymlink', () => {
-    it('removes a symlink', async () => {
+    it('removes a link and returns status removed', async () => {
       const source = join(tmpDir, 'source.txt')
       const target = join(tmpDir, 'target.txt')
       await writeFile(source, 'hello')
       await createSymlink(source, target)
 
-      const result = await removeSymlink(target)
-      expect(result.status).toBe('created') // 'created' means operation was successful
+      const result = await removeSymlink(target, { expectedSource: source })
+      expect(result.status).toBe('removed')
 
       const exists = await lstat(target).catch(() => null)
       expect(exists).toBeNull()
     })
 
-    it('skips non-symlink paths', async () => {
+    it('skips non-managed real files', async () => {
       const target = join(tmpDir, 'real-file.txt')
       await writeFile(target, 'hello')
 
       const result = await removeSymlink(target)
       expect(result.status).toBe('skipped')
 
-      // File should still exist
       const content = await readFile(target, 'utf-8')
       expect(content).toBe('hello')
     })
@@ -152,11 +171,9 @@ describe('symlink', () => {
       await writeFile(source, 'source content')
       await writeFile(target, 'original content')
 
-      // Create backup and symlink
       await createSymlink(source, target, { force: true, backup: true })
-
-      // Remove with restore
-      await removeSymlink(target, { restore: true })
+      const res = await removeSymlink(target, { restore: true, expectedSource: source })
+      expect(res.status).toBe('removed')
 
       const content = await readFile(target, 'utf-8')
       expect(content).toBe('original content')
@@ -164,7 +181,7 @@ describe('symlink', () => {
   })
 
   describe('verifySymlink', () => {
-    it('returns valid for correct symlink', async () => {
+    it('returns valid for correct link', async () => {
       const source = join(tmpDir, 'source.txt')
       const target = join(tmpDir, 'target.txt')
       await writeFile(source, 'hello')
@@ -182,9 +199,10 @@ describe('symlink', () => {
       expect(status.status).toBe('missing')
     })
 
-    it('returns not-symlink for real files', async () => {
+    it('returns not-symlink for unrelated real files', async () => {
       const target = join(tmpDir, 'real-file.txt')
       const source = join(tmpDir, 'source.txt')
+      await writeFile(source, 'source')
       await writeFile(target, 'hello')
 
       const status = await verifySymlink(target, source)
@@ -192,44 +210,27 @@ describe('symlink', () => {
     })
   })
 
-  describe('isSymlink', () => {
-    it('returns true for symlinks', async () => {
-      const source = join(tmpDir, 'source.txt')
-      const target = join(tmpDir, 'target.txt')
-      await writeFile(source, 'hello')
-      await createSymlink(source, target)
+  describe('isSymlink & getSymlinkTarget', () => {
+    it('returns true and target for directory symlink/junction', async () => {
+      const sourceDir = join(tmpDir, 'src-dir')
+      const targetDir = join(tmpDir, 'tgt-dir')
+      await mkdir(sourceDir)
+      await createSymlink(sourceDir, targetDir)
 
-      expect(await isSymlink(target)).toBe(true)
+      expect(await isSymlink(targetDir)).toBe(true)
+      expect(await getSymlinkTarget(targetDir)).toBeTruthy()
     })
 
-    it('returns false for regular files', async () => {
+    it('returns false and null for regular files', async () => {
       const file = join(tmpDir, 'file.txt')
       await writeFile(file, 'hello')
 
       expect(await isSymlink(file)).toBe(false)
+      expect(await getSymlinkTarget(file)).toBeNull()
     })
 
     it('returns false for non-existent paths', async () => {
       expect(await isSymlink(join(tmpDir, 'nope'))).toBe(false)
-    })
-  })
-
-  describe('getSymlinkTarget', () => {
-    it('returns link target for symlinks', async () => {
-      const source = join(tmpDir, 'source.txt')
-      const target = join(tmpDir, 'target.txt')
-      await writeFile(source, 'hello')
-      await createSymlink(source, target)
-
-      const linkTarget = await getSymlinkTarget(target)
-      expect(linkTarget).toBe('source.txt')
-    })
-
-    it('returns null for non-symlinks', async () => {
-      const file = join(tmpDir, 'file.txt')
-      await writeFile(file, 'hello')
-
-      expect(await getSymlinkTarget(file)).toBeNull()
     })
   })
 })

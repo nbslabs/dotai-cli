@@ -1,31 +1,61 @@
 import { readdir, readFile, appendFile, writeFile, stat, mkdir } from 'fs/promises'
-import { join, relative } from 'path'
+import { join, relative, resolve, isAbsolute } from 'path'
+import { execFile } from 'child_process'
+import { promisify } from 'util'
 import { createInterface } from 'readline'
+import ignoreFactory from 'ignore'
 import { pathExists } from '../../utils/fs'
+import { VERSION } from '../../version'
 
-interface McpRequest {
+const execFileAsync = promisify(execFile)
+
+export interface McpRequest {
   jsonrpc: '2.0'
   id?: number | string
   method: string
   params?: Record<string, unknown>
 }
 
-interface McpResponse {
+export interface McpResponse {
   jsonrpc: '2.0'
   id?: number | string | null
   result?: unknown
   error?: { code: number; message: string }
 }
 
+const MODULE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
+
+export function assertSafeSubpath(baseDir: string, candidatePath: string): string {
+  const resolvedBase = resolve(baseDir)
+  const resolvedCandidate = resolve(candidatePath)
+  const rel = relative(resolvedBase, resolvedCandidate)
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`Access denied: path escapes allowed directory (${candidatePath})`)
+  }
+  return resolvedCandidate
+}
+
+export function validateModuleName(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) {
+    throw new Error(`Invalid module name: "${name}"`)
+  }
+  if (!MODULE_NAME_REGEX.test(trimmed)) {
+    throw new Error(`Invalid module name "${name}": use letters, digits, dots, underscores, or hyphens`)
+  }
+  return trimmed
+}
+
 const TOOLS_MANIFEST = {
   tools: [
     {
       name: 'knowledge_query',
-      description: 'Search the codebase knowledge base for information about a topic, module, or concept',
+      description: 'Search the codebase knowledge base and return ranked matching sections',
       inputSchema: {
         type: 'object',
         properties: {
           question: { type: 'string', description: 'What you want to know about the codebase' },
+          limit: { type: 'number', description: 'Maximum matching sections to return (default: 8)' },
         },
         required: ['question'],
       },
@@ -43,11 +73,11 @@ const TOOLS_MANIFEST = {
     },
     {
       name: 'knowledge_recent_changes',
-      description: 'Get recent codebase changes from the knowledge changelog',
+      description: 'Get recent codebase changes from the knowledge changelog blended with recent git commits',
       inputSchema: {
         type: 'object',
         properties: {
-          limit: { type: 'number', description: 'Number of changelog entries to return (default 10)' },
+          limit: { type: 'number', description: 'Number of entries to return (default 10)' },
         },
       },
     },
@@ -58,22 +88,24 @@ const TOOLS_MANIFEST = {
     },
     {
       name: 'knowledge_append',
-      description: 'Persist a discovery or finding to the knowledge base so it survives across sessions. Use this whenever you discover something non-obvious about the codebase - gotchas, patterns, or module-specific insights.',
+      description:
+        'Persist a discovery or finding to the knowledge base so it survives across sessions. Use this whenever you discover something non-obvious about the codebase - gotchas, patterns, or module-specific insights.',
       inputSchema: {
         type: 'object',
         properties: {
           target: {
             type: 'string',
             enum: ['gotchas', 'patterns'],
-            description: 'Which knowledge file to append to. Use "gotchas" for edge cases, bugs, and never-do rules. Use "patterns" for recurring code patterns.',
+            description:
+              'Which knowledge file to append to. Use "gotchas" for edge cases, bugs, and never-do rules. Use "patterns" for recurring code patterns.',
           },
           module: {
             type: 'string',
-            description: 'If the finding is specific to a module, provide the module name (as shown in INDEX.md). Overrides target.',
+            description: 'If the finding is specific to a module, provide the module name (overrides target).',
           },
           finding: {
             type: 'string',
-            description: 'The discovery to persist. Be specific: include file names, function names, and explain WHY. Keep under 3 sentences.',
+            description: 'The discovery to persist. Include file/function names and explain WHY. Keep under 3 sentences.',
           },
           agent: {
             type: 'string',
@@ -85,55 +117,44 @@ const TOOLS_MANIFEST = {
     },
     {
       name: 'knowledge_explore',
-      description: 'Read source files from the project so you can perform deep analysis. Returns file paths and contents for the specified directory. Use this to understand code deeply, then call knowledge_append to persist your findings.',
+      description:
+        'Read source files from the project so you can perform deep analysis (respects .gitignore and supports offset pagination).',
       inputSchema: {
         type: 'object',
         properties: {
           path: {
             type: 'string',
-            description: 'Relative directory path to explore (e.g. "src/core", "src/api"). Defaults to project root if not specified.',
+            description: 'Relative directory path to explore (e.g. "src/core"). Defaults to project root.',
           },
           extensions: {
             type: 'string',
-            description: 'Comma-separated file extensions to include (e.g. "ts,js,py"). Defaults to all recognized source files.',
+            description: 'Comma-separated file extensions to include (e.g. "ts,js,py").',
           },
           maxFiles: {
             type: 'number',
-            description: 'Maximum number of files to return (default: 15). Each file is truncated to 200 lines.',
+            description: 'Maximum number of files to return per page (default: 15). Each file is truncated to 200 lines.',
+          },
+          offset: {
+            type: 'number',
+            description: 'Zero-based file offset for pagination (default: 0).',
           },
         },
       },
     },
     {
       name: 'knowledge_populate_ai_md',
-      description: 'Update the project-specific sections of AI.md (Project Overview, Architecture, Tech Stack, Key Commands, Important Constraints, Common Pitfalls) while preserving all dotai instruction sections. First use knowledge_explore to understand the codebase, then call this tool with your composed content.',
+      description:
+        'Update the project-specific sections of AI.md (Project Overview, Architecture, Tech Stack, Coding Conventions, Key Commands, Important Constraints, Common Pitfalls) while preserving dotai headers.',
       inputSchema: {
         type: 'object',
         properties: {
-          projectOverview: {
-            type: 'string',
-            description: 'Content for the "Project Overview" section. Describe what the project does.',
-          },
-          architecture: {
-            type: 'string',
-            description: 'Content for the "Architecture" section. List directories and their purposes.',
-          },
-          techStack: {
-            type: 'string',
-            description: 'Content for the "Tech Stack" section. List technologies with versions.',
-          },
-          keyCommands: {
-            type: 'string',
-            description: 'Content for the "Key Commands" section. Use markdown table format.',
-          },
-          constraints: {
-            type: 'string',
-            description: 'Content for the "Important Constraints" section. List hard rules.',
-          },
-          pitfalls: {
-            type: 'string',
-            description: 'Content for the "Common Pitfalls" section. List gotchas.',
-          },
+          projectOverview: { type: 'string', description: 'Content for the "Project Overview" section.' },
+          architecture: { type: 'string', description: 'Content for the "Architecture" section.' },
+          techStack: { type: 'string', description: 'Content for the "Tech Stack" section.' },
+          codingConventions: { type: 'string', description: 'Content for the "Coding Conventions" section.' },
+          keyCommands: { type: 'string', description: 'Content for the "Key Commands" section.' },
+          constraints: { type: 'string', description: 'Content for the "Important Constraints" section.' },
+          pitfalls: { type: 'string', description: 'Content for the "Common Pitfalls" section.' },
         },
       },
     },
@@ -147,9 +168,6 @@ export class KnowledgeMcpServer {
     private aiDir: string = '.ai'
   ) {}
 
-  /**
-   * Start listening on stdin, writing to stdout (JSON-RPC 2.0).
-   */
   async start(): Promise<void> {
     const rl = createInterface({
       input: process.stdin,
@@ -179,18 +197,23 @@ export class KnowledgeMcpServer {
     }
   }
 
-  /**
-   * Handle a JSON-RPC request object.
-   */
-  private async handleRequest(req: McpRequest): Promise<McpResponse | null> {
+  async handleRequest(req: McpRequest): Promise<McpResponse | null> {
     try {
       switch (req.method) {
-        case 'initialize':
+        case 'initialize': {
+          const clientProtocol =
+            typeof req.params?.protocolVersion === 'string'
+              ? req.params.protocolVersion
+              : '2024-11-05'
           return this.makeResult(req.id, {
-            protocolVersion: '2024-11-05',
+            protocolVersion: clientProtocol,
             capabilities: { tools: {} },
-            serverInfo: { name: 'dotai-knowledge', version: '2.0.0' },
+            serverInfo: { name: 'dotai-knowledge', version: VERSION },
           })
+        }
+
+        case 'ping':
+          return this.makeResult(req.id, {})
 
         case 'tools/list':
           return this.makeResult(req.id, TOOLS_MANIFEST)
@@ -199,11 +222,9 @@ export class KnowledgeMcpServer {
           return await this.handleToolCall(req)
 
         case 'notifications/initialized':
-          // Notifications have no id and must NOT receive a response per JSON-RPC 2.0
           return null
 
         default:
-          // All notifications (no id) must not get a response
           if (req.method.startsWith('notifications/') || req.id === undefined) {
             return null
           }
@@ -232,7 +253,7 @@ export class KnowledgeMcpServer {
 
     switch (toolName) {
       case 'knowledge_query':
-        content = await this.toolQuery(String(args.question ?? ''))
+        content = await this.toolQuery(String(args.question ?? ''), Number(args.limit) || 8)
         break
       case 'knowledge_get_module':
         content = await this.toolGetModule(String(args.name ?? ''))
@@ -255,7 +276,8 @@ export class KnowledgeMcpServer {
         content = await this.toolExplore(
           args.path as string | undefined,
           args.extensions as string | undefined,
-          Number(args.maxFiles) || 15
+          Number(args.maxFiles) || 15,
+          Math.max(0, Number(args.offset) || 0)
         )
         break
       case 'knowledge_populate_ai_md':
@@ -275,70 +297,126 @@ export class KnowledgeMcpServer {
   }
 
   /**
-   * Tool: knowledge_query - search knowledge files for keywords.
+   * Section-level TF/coverage ranked search across all markdown files in `.ai/knowledge/`.
    */
-  private async toolQuery(question: string): Promise<string> {
-    const words = question.toLowerCase().split(/\s+/).filter(Boolean)
-    if (words.length === 0) return 'Please provide a search query.'
+  private async toolQuery(question: string, limit: number = 8): Promise<string> {
+    const terms = Array.from(
+      new Set(
+        question
+          .toLowerCase()
+          .split(/[^a-z0-9._-]+/)
+          .filter((w) => w.length >= 2)
+      )
+    )
+    if (terms.length === 0) return 'Please provide a search query.'
 
-    const matches: { file: string; line: string }[] = []
     const mdFiles = await this.getAllMarkdownFiles(this.knowledgePath)
+    const scored: { file: string; heading: string; body: string; score: number }[] = []
 
     for (const filePath of mdFiles) {
       const content = await readFile(filePath, 'utf-8')
-      const lines = content.split('\n')
-      const relFile = relative(this.knowledgePath, filePath)
+      const relFile = relative(this.knowledgePath, filePath).replace(/\\/g, '/')
+      // Split into sections at ## or ### headings
+      const sections = content.split(/(?=^#{2,3}\s+)/m)
 
-      for (const line of lines) {
-        const lower = line.toLowerCase()
-        if (words.some((w) => lower.includes(w))) {
-          matches.push({ file: relFile, line: line.trim() })
-          if (matches.length >= 20) break
+      for (const sec of sections) {
+        const trimmed = sec.trim()
+        if (!trimmed) continue
+        const firstLineEnd = trimmed.indexOf('\n')
+        const heading = firstLineEnd === -1 ? trimmed : trimmed.slice(0, firstLineEnd)
+        const lowerHeading = heading.toLowerCase()
+        const lowerBody = trimmed.toLowerCase()
+
+        let matchedTerms = 0
+        let score = 0
+        for (const term of terms) {
+          let occurrences = 0
+          let pos = lowerBody.indexOf(term)
+          while (pos !== -1) {
+            occurrences++
+            pos = lowerBody.indexOf(term, pos + term.length)
+          }
+          if (occurrences > 0) {
+            matchedTerms++
+            // Log-scaled TF + heading boost
+            score += 1 + Math.log(occurrences)
+            if (lowerHeading.includes(term)) score += 2
+          }
+        }
+
+        if (matchedTerms > 0) {
+          // Boost sections covering a higher fraction of query terms
+          score *= 1 + matchedTerms / terms.length
+          scored.push({ file: relFile, heading, body: trimmed, score })
         }
       }
-      if (matches.length >= 20) break
     }
 
-    if (matches.length === 0) {
+    if (scored.length === 0) {
       return `No results found for: "${question}"`
     }
 
-    const results = matches.map((m) => `**${m.file}**: ${m.line}`).join('\n')
-    return `## Search Results for "${question}"\n\n${results}`
+    scored.sort((a, b) => b.score - a.score)
+    const top = scored.slice(0, limit)
+    const formatted = top
+      .map((s) => `#### ${s.file}\n${s.body}`)
+      .join('\n\n---\n\n')
+
+    return `## Search Results for "${question}" (${top.length} of ${scored.length} matching sections)\n\n${formatted}`
   }
 
-  /**
-   * Tool: knowledge_get_module - return full module knowledge file.
-   */
   private async toolGetModule(name: string): Promise<string> {
-    const modulePath = join(this.knowledgePath, 'modules', `${name}.md`)
+    const safeName = validateModuleName(name)
+    const modulesDir = join(this.knowledgePath, 'modules')
+    const modulePath = assertSafeSubpath(modulesDir, join(modulesDir, `${safeName}.md`))
+
     if (!(await pathExists(modulePath))) {
-      return `Module "${name}" not found. Run \`dotai knowledge list\` to see available modules.`
+      return `Module "${safeName}" not found. Call \`knowledge_list_modules\` to see available modules.`
     }
     return await readFile(modulePath, 'utf-8')
   }
 
   /**
-   * Tool: knowledge_recent_changes - return changelog entries.
+   * Return recent knowledge changelog entries blended with recent git log commits.
    */
   private async toolRecentChanges(limit: number = 10): Promise<string> {
+    const parts: string[] = []
+
     const changelogPath = join(this.knowledgePath, 'changelog.md')
-    if (!(await pathExists(changelogPath))) {
-      return 'No changelog found. Run `dotai knowledge init` and then `/learn` to populate.'
+    if (await pathExists(changelogPath)) {
+      const content = await readFile(changelogPath, 'utf-8')
+      const entries = content.split(/^## /m).slice(1, limit + 1)
+      if (entries.length > 0) {
+        parts.push(
+          '### Knowledge Changelog\n\n' + entries.map((e) => `## ${e.trim()}`).join('\n\n')
+        )
+      }
     }
 
-    const content = await readFile(changelogPath, 'utf-8')
-    const entries = content.split(/^## /m).slice(1, limit + 1)
-    if (entries.length === 0) {
-      return 'Changelog is empty. Use `/learn` or `knowledge_append` to start tracking changes.'
+    // Blend recent git commits if inside a git repository
+    if (await pathExists(join(this.projectRoot, '.git'))) {
+      try {
+        const { stdout } = await execFileAsync(
+          'git',
+          ['log', `-n`, String(limit), '--pretty=format:- `%h` (%ad) %s', '--date=short'],
+          { cwd: this.projectRoot }
+        )
+        const trimmed = stdout.trim()
+        if (trimmed) {
+          parts.push(`### Recent Git Commits\n\n${trimmed}`)
+        }
+      } catch {
+        // Ignore if git is unavailable or repo has no commits yet
+      }
     }
 
-    return entries.map((e) => `## ${e.trim()}`).join('\n\n')
+    if (parts.length === 0) {
+      return 'No recent changes found. Use `/learn` or `knowledge_append` to start tracking changes.'
+    }
+
+    return parts.join('\n\n---\n\n')
   }
 
-  /**
-   * Tool: knowledge_list_modules - list all available modules.
-   */
   private async toolListModules(): Promise<string> {
     const modulesDir = join(this.knowledgePath, 'modules')
     if (!(await pathExists(modulesDir))) {
@@ -361,9 +439,6 @@ export class KnowledgeMcpServer {
     return lines.join('\n')
   }
 
-  /**
-   * Tool: knowledge_append - write a finding to the knowledge base.
-   */
   private async toolAppend(
     finding: string,
     target: string,
@@ -379,18 +454,19 @@ export class KnowledgeMcpServer {
     let targetName: string
 
     if (module) {
-      targetPath = join(this.knowledgePath, 'modules', `${module}.md`)
-      targetName = `modules/${module}.md`
+      const safeModule = validateModuleName(module)
+      const modulesDir = join(this.knowledgePath, 'modules')
+      targetPath = assertSafeSubpath(modulesDir, join(modulesDir, `${safeModule}.md`))
+      targetName = `modules/${safeModule}.md`
     } else if (target === 'patterns') {
-      targetPath = join(this.knowledgePath, 'patterns.md')
+      targetPath = assertSafeSubpath(this.knowledgePath, join(this.knowledgePath, 'patterns.md'))
       targetName = 'patterns.md'
     } else {
-      targetPath = join(this.knowledgePath, 'gotchas.md')
+      targetPath = assertSafeSubpath(this.knowledgePath, join(this.knowledgePath, 'gotchas.md'))
       targetName = 'gotchas.md'
     }
 
     if (!(await pathExists(targetPath))) {
-      // Auto-create the file with a proper header
       const dir = join(targetPath, '..')
       if (!(await pathExists(dir))) {
         await mkdir(dir, { recursive: true })
@@ -400,25 +476,73 @@ export class KnowledgeMcpServer {
       if (module) {
         header = `<!-- AUTO-GENERATED: safe to edit, do not delete header -->\n# Module: ${module}\n\n> Auto-created by knowledge_append.\n`
       } else if (target === 'patterns') {
-        header = `<!-- AUTO-GENERATED: safe to edit, do not delete header -->\n# Patterns\n\n> Recurring code patterns.\n> Added by: AI agents (/learn command) and humans.\n`
+        header = `<!-- AUTO-GENERATED: safe to edit, do not delete header -->\n# Patterns\n\n> Recurring code patterns.\n> Added by: AI agents and humans.\n`
       } else {
-        header = `<!-- AUTO-GENERATED: safe to edit, do not delete header -->\n# Gotchas & Edge Cases\n\n> Things that are NOT obvious from reading the code.\n> Added by: AI agents (/learn command) and humans.\n`
+        header = `<!-- AUTO-GENERATED: safe to edit, do not delete header -->\n# Gotchas & Edge Cases\n\n> Things that are NOT obvious from reading the code.\n> Added by: AI agents and humans.\n`
       }
 
       await writeFile(targetPath, header, 'utf-8')
     }
 
     await appendFile(targetPath, entry, 'utf-8')
+    await this.prependChangelog(timestamp, targetName, agent, finding.trim())
+
     return `OK: Finding appended to ${targetName}`
   }
 
+  private async prependChangelog(
+    timestamp: string,
+    targetName: string,
+    agent: string,
+    finding: string
+  ): Promise<void> {
+    const changelogPath = join(this.knowledgePath, 'changelog.md')
+    const marker = '<!-- Entries are prepended (newest first) -->'
+    const summary = finding.length > 160 ? finding.slice(0, 157) + '...' : finding
+    const entry = `\n## ${timestamp} — ${targetName} (${agent})\n${summary}\n`
+
+    if (!(await pathExists(changelogPath))) {
+      await mkdir(this.knowledgePath, { recursive: true })
+      await writeFile(
+        changelogPath,
+        `<!-- AUTO-GENERATED: safe to edit, do not delete header -->\n# Knowledge Changelog\n\n${marker}\n${entry}`,
+        'utf-8'
+      )
+      return
+    }
+
+    const existing = await readFile(changelogPath, 'utf-8')
+    if (existing.includes(marker)) {
+      await writeFile(changelogPath, existing.replace(marker, `${marker}\n${entry}`), 'utf-8')
+    } else {
+      await appendFile(changelogPath, entry, 'utf-8')
+    }
+  }
+
+  private async loadIgnoreFilter() {
+    const ig = ignoreFactory()
+    for (const rel of ['.gitignore', join(this.aiDir, 'ignore', '.aiignore')]) {
+      const p = join(this.projectRoot, rel)
+      if (await pathExists(p)) {
+        try {
+          const content = await readFile(p, 'utf-8')
+          ig.add(content)
+        } catch {
+          // Ignore unreadable files
+        }
+      }
+    }
+    return ig
+  }
+
   /**
-   * Tool: knowledge_explore - read source files for agent deep analysis.
+   * Read source files with .gitignore filtering and `offset` pagination.
    */
   private async toolExplore(
     dirPath?: string,
     extensions?: string,
-    maxFiles: number = 15
+    maxFiles: number = 15,
+    offset: number = 0
   ): Promise<string> {
     const SKIP_DIRS = new Set([
       'node_modules', '.git', 'dist', 'build', 'out', 'target',
@@ -433,70 +557,81 @@ export class KnowledgeMcpServer {
     ])
 
     const allowedExts = extensions
-      ? new Set(extensions.split(',').map((e) => (e.startsWith('.') ? e : `.${e}`)))
+      ? new Set(extensions.split(',').map((e) => (e.startsWith('.') ? e.trim() : `.${e.trim()}`)))
       : DEFAULT_EXTS
 
     const targetDir = dirPath
-      ? join(this.projectRoot, dirPath)
-      : this.projectRoot
+      ? assertSafeSubpath(this.projectRoot, join(this.projectRoot, dirPath))
+      : resolve(this.projectRoot)
 
     if (!(await pathExists(targetDir))) {
       return `Error: directory not found: ${dirPath ?? this.projectRoot}`
     }
 
-    const MAX_LINES = 200
-    const files: { path: string; content: string }[] = []
+    const ig = await this.loadIgnoreFilter()
+    const matchedPaths: { fullPath: string; relPosix: string }[] = []
 
-    const collect = async (dir: string): Promise<void> => {
-      if (files.length >= maxFiles) return
+    const collectPaths = async (dir: string): Promise<void> => {
       const entries = await readdir(dir, { withFileTypes: true })
+      entries.sort((a, b) => a.name.localeCompare(b.name))
 
       for (const entry of entries) {
-        if (files.length >= maxFiles) return
         const fullPath = join(dir, entry.name)
+        const relPosix = relative(this.projectRoot, fullPath).replace(/\\/g, '/')
 
         if (entry.isDirectory()) {
           if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue
-          await collect(fullPath)
+          if (relPosix && ig.ignores(`${relPosix}/`)) continue
+          await collectPaths(fullPath)
         } else if (entry.isFile()) {
-          const ext = entry.name.substring(entry.name.lastIndexOf('.'))
+          if (relPosix && ig.ignores(relPosix)) continue
+          const dotIdx = entry.name.lastIndexOf('.')
+          if (dotIdx === -1) continue
+          const ext = entry.name.substring(dotIdx)
           if (!allowedExts.has(ext)) continue
-          // Skip large files
           const fileStat = await stat(fullPath)
           if (fileStat.size > 100 * 1024) continue
-
-          const content = await readFile(fullPath, 'utf-8')
-          const lines = content.split('\n')
-          const truncated = lines.length > MAX_LINES
-            ? lines.slice(0, MAX_LINES).join('\n') + `\n... (truncated, ${lines.length} total lines)`
-            : content
-
-          files.push({
-            path: relative(this.projectRoot, fullPath),
-            content: truncated,
-          })
+          matchedPaths.push({ fullPath, relPosix })
         }
       }
     }
 
-    await collect(targetDir)
+    await collectPaths(targetDir)
 
-    if (files.length === 0) {
+    if (matchedPaths.length === 0) {
       return `No source files found in: ${dirPath ?? '.'}`
     }
 
-    const output = files.map((f) =>
-      `## ${f.path}\n\`\`\`\n${f.content}\n\`\`\``
-    ).join('\n\n')
+    const page = matchedPaths.slice(offset, offset + maxFiles)
+    if (page.length === 0) {
+      return `No more files at offset ${offset} (total matched: ${matchedPaths.length}).`
+    }
 
-    return `# Source Files (${files.length} files from ${dirPath ?? '.'})\n\n${output}\n\n---\n**AUTO-PERSIST REQUIRED**: You have just read source code. For each non-obvious finding (gotcha, pattern, constraint, hidden dependency) that is NOT already in the knowledge base, you MUST immediately call \`knowledge_append\` to persist it. Do not wait - persist each finding as you identify it.`
+    const MAX_LINES = 200
+    const files: { path: string; content: string }[] = []
+
+    for (const item of page) {
+      const content = await readFile(item.fullPath, 'utf-8')
+      const lines = content.split('\n')
+      const truncated =
+        lines.length > MAX_LINES
+          ? lines.slice(0, MAX_LINES).join('\n') + `\n... (truncated, ${lines.length} total lines)`
+          : content
+      files.push({ path: item.relPosix, content: truncated })
+    }
+
+    const nextOffset = offset + page.length
+    const hasMore = nextOffset < matchedPaths.length
+    const paginationNote = hasMore
+      ? `\n\n---\nShowing ${offset + 1}–${nextOffset} of ${matchedPaths.length} files. Call again with \`offset: ${nextOffset}\` for the next page.`
+      : `\n\n---\nShowing ${offset + 1}–${nextOffset} of ${matchedPaths.length} files (end of results).`
+
+    const output = files.map((f) => `## ${f.path}\n\`\`\`\n${f.content}\n\`\`\``).join('\n\n')
+    return `# Source Files (${files.length} of ${matchedPaths.length} from ${dirPath ?? '.'})\n\n${output}${paginationNote}`
   }
 
-  /**
-   * Tool: knowledge_populate_ai_md - update AI.md project sections preserving dotai instructions.
-   */
   private async toolPopulateAiMd(sections: Record<string, string>): Promise<string> {
-    const aiMdPath = join(this.projectRoot, this.aiDir, 'AI.md')
+    const aiMdPath = assertSafeSubpath(this.projectRoot, join(this.projectRoot, this.aiDir, 'AI.md'))
 
     if (!(await pathExists(aiMdPath))) {
       return 'Error: AI.md not found. Run `dotai init` first.'
@@ -504,7 +639,6 @@ export class KnowledgeMcpServer {
 
     const existing = await readFile(aiMdPath, 'utf-8')
 
-    // Section mappings: parameter name -> heading in AI.md
     const sectionMap: Record<string, string> = {
       projectOverview: '## Project Overview',
       architecture: '## Architecture',
@@ -521,19 +655,21 @@ export class KnowledgeMcpServer {
       const value = sections[key]
       if (!value || !value.trim()) continue
 
-      // Find the section and replace its content (up to the next ## heading)
       const headingIdx = updated.indexOf(heading)
       if (headingIdx === -1) continue
 
-      // Find the next ## heading after this one
       const afterHeading = headingIdx + heading.length
       const nextHeadingMatch = updated.substring(afterHeading).match(/\n## /)
       const nextHeadingIdx = nextHeadingMatch
         ? afterHeading + (nextHeadingMatch.index ?? updated.length)
         : updated.length
 
-      // Replace the section content
-      updated = updated.substring(0, afterHeading) + '\n\n' + value.trim() + '\n\n' + updated.substring(nextHeadingIdx)
+      updated =
+        updated.substring(0, afterHeading) +
+        '\n\n' +
+        value.trim() +
+        '\n\n' +
+        updated.substring(nextHeadingIdx)
     }
 
     await writeFile(aiMdPath, updated, 'utf-8')
@@ -549,9 +685,6 @@ export class KnowledgeMcpServer {
     process.stdout.write(JSON.stringify(response) + '\n')
   }
 
-  /**
-   * Recursively find all .md files under a directory.
-   */
   private async getAllMarkdownFiles(dirPath: string): Promise<string[]> {
     const results: string[] = []
     if (!(await pathExists(dirPath))) return results

@@ -1,0 +1,43 @@
+{
+  "manifest_version": 3,
+  "name": "UI Annotate",
+  "short_name": "UI Annotate",
+  "version": "1.0.0",
+  "description": "Mark UI changes on any page and send them to your AI coding agent (Claude Code, Antigravity), which makes them.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs0r/u3xI4ZIi9oJNMNglsbpbPOhm/Sj4qXwSfYhYAYB7IU3C2IcVS69mv0cahVtfiiRQTyrdKxm8uq1Um0NWcftbcrfU5ayBu5bpk3VOb6Qk4+CU9Bo0YkHZWAf6J5zwtb4aTloAJaXVmslwoZ7/oEhny3AxJjWDzkJw7wMVEIUAYbe0iNSak/DkDS9OKUFTwqEtBxzjRFHf9bvNgOyq0ck5+yUuZ6nvPeyd3Nj7r+dNey726LsiZ1aFsWuqwOj/RcKv8sQO/jkGK1GRbshRUNxbyaC/MkqiQ9OqjGuk59NsSOCIMMr5TcCq6VRFPTctgTgRENWuYnzFOMkQlqM0VQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:4519/*"
+  ],
+  "background": {
+    "service_worker": "sw.js"
+  },
+  "action": {
+    "default_title": "UI Annotate: mark changes on this page",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+A"
+      },
+      "description": "Show or hide the UI Annotate toolbar"
+    }
+  }
+}

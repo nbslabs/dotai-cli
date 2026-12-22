@@ -1,7 +1,7 @@
 export interface KnowledgeConfig {
   enabled: boolean
-  scanDepth: number           // kept for backward compat with existing configs
-  excludePatterns: string[]   // kept for backward compat with existing configs
-  autoUpdateOnCommit: boolean // legacy — no longer used (hook removed)
-  mcpPort?: number            // if set, serve MCP on this port (else stdio)
+  scanDepth?: number           // legacy — kept optional for backward compat
+  excludePatterns?: string[]   // legacy — kept optional for backward compat
+  autoUpdateOnCommit?: boolean // legacy — kept optional for backward compat
+  mcpPort?: number             // if set, serve MCP on this port (else stdio)
 }

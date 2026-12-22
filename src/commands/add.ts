@@ -1,13 +1,13 @@
 import type { CommandModule } from 'yargs'
-import { join } from 'path'
+import { basename } from 'path'
 import { logger } from '../utils/logger'
-import { readConfig, writeConfig, markToolLinked } from '../core/config'
-import { getToolById, isValidToolId } from '../core/registry'
-import { createSymlink } from '../core/symlink'
-import { scaffoldAiDir } from '../core/scaffold'
-import { pathExists } from '../utils/fs'
+import { writeConfig, markToolLinked } from '../core/config'
+import { resolveTool, isKnownToolId, getGitignoreEntries } from '../core/registry'
+import { scaffoldAiDir, updateGitignore } from '../core/scaffold'
+import { planLinks, applyLinkPlan } from '../core/link-planner'
+import { withProject, type GlobalFlags } from '../utils/command'
 
-interface AddArgs {
+interface AddArgs extends GlobalFlags {
   tool: string
   link?: boolean
   'dry-run'?: boolean
@@ -20,12 +20,12 @@ export const addCommand: CommandModule<{}, AddArgs> = {
     yargs
       .positional('tool', {
         type: 'string',
-        description: 'Tool ID: claude | gemini | copilot | antigravity',
+        description: 'Tool ID (core: claude, gemini, copilot, antigravity; optional: codex, cursor, windsurf, kiro, opencode, zed, cline)',
         demandOption: true,
       })
       .option('link', {
         type: 'boolean',
-        description: 'Auto-link after adding',
+        description: 'Auto-link after adding (use --no-link to skip)',
         default: true,
       })
       .option('dry-run', {
@@ -33,83 +33,87 @@ export const addCommand: CommandModule<{}, AddArgs> = {
         description: 'Preview only',
       }),
 
-  handler: async (argv) => {
-    try {
-      const projectRoot = process.cwd()
-      const config = await readConfig(projectRoot)
+  handler: withProject<AddArgs>('Add', async ({ projectRoot, config, aiDir }, argv) => {
+    const toolId = argv.tool
+    const dryRun = Boolean(argv['dry-run'])
 
-      if (!config) {
-        logger.error('No .dotai.json found. Run `dotai init` first.')
-        process.exit(1)
-        return
-      }
-
-      const toolId = argv.tool
-      const dryRun = argv['dry-run'] || false
-
-      if (!isValidToolId(toolId)) {
-        logger.error(`Unknown tool: ${toolId}. Use \`dotai list --all\` to see available tools.`)
-        process.exit(1)
-        return
-      }
-
-      if (config.tools.includes(toolId)) {
-        logger.warn(`Tool '${toolId}' is already configured.`)
-        return
-      }
-
-      const tool = getToolById(toolId)!
-
-      logger.title(`dotai add ${toolId}`)
-      logger.newline()
-
-      if (dryRun) {
-        logger.info(`[DRY RUN] Would add ${tool.name} to project config`)
-        return
-      }
-
-      // Add to config
-      config.tools.push(toolId)
-      config.links[toolId] = { linked: false }
-
-      // Create tool-specific template files if needed
-      logger.plain('Creating tool-specific files...')
-      await scaffoldAiDir(projectRoot, {
-        projectName: '',
-        projectDescription: '',
-        aiDir: config.aiDir,
-        tools: [toolId],
-      })
-
-      // Link if requested
-      if (argv.link !== false) {
-        logger.newline()
-        logger.plain(`Linking ${tool.name}...`)
-
-        const aiPath = join(projectRoot, config.aiDir)
-        for (const link of tool.links) {
-          const source = join(aiPath, link.source)
-          const target = join(projectRoot, link.target)
-
-          if (!link.required && !(await pathExists(source))) continue
-
-          const result = await createSymlink(source, target, { force: false })
-          if (result.status === 'created' || result.status === 'already-linked') {
-            logger.success(`${link.target} → ${config.aiDir}/${link.source}`)
-          }
-        }
-
-        markToolLinked(config, toolId)
-      }
-
-      await writeConfig(projectRoot, config)
-
-      logger.newline()
-      logger.success(`Added ${tool.name} to project.`)
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err)
-      logger.error(`Add failed: ${message}`)
+    if (!isKnownToolId(toolId, config.customTools)) {
+      logger.error(`Unknown tool: ${toolId}. Use \`dotai list --all\` to see available tools.`)
       process.exit(1)
     }
-  },
+
+    if (config.tools.includes(toolId)) {
+      logger.warn(`Tool '${toolId}' is already configured.`)
+      return
+    }
+
+    const tool = resolveTool(toolId, config.customTools)!
+
+    logger.title(`dotai add ${toolId}`)
+    logger.newline()
+
+    if (dryRun) {
+      logger.info(`[DRY RUN] Would add ${tool.name} to project config`)
+    }
+
+    config.tools.push(toolId)
+    config.links[toolId] = { linked: false }
+
+    logger.plain('Creating tool-specific files...')
+    await scaffoldAiDir(projectRoot, {
+      projectName: basename(projectRoot),
+      projectDescription: '',
+      aiDir,
+      tools: [toolId],
+      dryRun,
+    })
+
+    if (argv.link !== false) {
+      logger.newline()
+      logger.plain(`Linking ${tool.name}...`)
+
+      const plan = planLinks(projectRoot, config, [toolId])
+      const applied = await applyLinkPlan(plan, {
+        force: false,
+        dryRun,
+        mode: config.linkMode || 'auto',
+      })
+
+      let ok = false
+      let failed = false
+      for (const { link, result } of applied) {
+        if (result.status === 'created' || result.status === 'already-linked') {
+          logger.success(`${link.relTarget} → ${link.relSource}`)
+          ok = true
+        } else if (result.status === 'dry-run') {
+          logger.info(`[DRY RUN] Would link ${link.relTarget} → ${link.relSource}`)
+        } else if (result.status === 'error') {
+          logger.error(`${link.relTarget}: ${result.message}`, 'windows-symlinks')
+          failed = true
+        } else if (result.status === 'skipped') {
+          logger.warn(`${link.relTarget}: ${result.message}`)
+          if (link.required) failed = true
+        }
+      }
+
+      if (!dryRun && ok && !failed) {
+        markToolLinked(config, toolId)
+      }
+    }
+
+    if (!dryRun) {
+      await writeConfig(projectRoot, config)
+
+      if (config.gitignore !== false) {
+        const entries = getGitignoreEntries([toolId], config.customTools)
+        const added = await updateGitignore(projectRoot, entries)
+        if (added > 0) {
+          logger.success(`Updated .gitignore (+${added} entries)`)
+        }
+      }
+    }
+
+    logger.newline()
+    logger.success(dryRun ? `[DRY RUN] Would add ${tool.name}.` : `Added ${tool.name} to project.`)
+  }),
 }

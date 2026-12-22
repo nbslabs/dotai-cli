@@ -7,601 +7,233 @@
   <a href="https://www.npmjs.com/package/@nbslabs/dotai"><img src="https://img.shields.io/npm/v/@nbslabs/dotai.svg" alt="npm version"></a>
   <a href="https://www.npmjs.com/package/@nbslabs/dotai"><img src="https://img.shields.io/npm/dm/@nbslabs/dotai.svg" alt="npm downloads"></a>
   <a href="https://github.com/nbslabs/dotai-cli/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license"></a>
-  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg" alt="node version"></a>
+  <a href="https://nodejs.org"><img src="https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg" alt="node version"></a>
 </p>
 
 ---
 
-AI coding tools each expect their own config directory — `.claude/`, `.gemini/`, `.github/`, `.agents/`. **dotai** creates a single `.ai/` directory as your source of truth and symlinks everything to where each tool expects it.
+AI coding tools each expect their own config directory — `.claude/`, `.gemini/`, `.github/`, `.agents/`, `.cursor/`, `.codex/`. **dotai** creates a single `.ai/` directory as your source of truth, compiles canonical commands and rules into each tool's native format, and keeps everything linked and verified.
 
 Edit one file. Every tool stays in sync.
-
-## What's New in v3.1.0 — Resource Management Commands
-
-Manage **every aspect** of your AI tool configuration from the CLI — MCP servers, skills, rules, slash commands, and config settings.
-
-```bash
-dotai mcp add my-server -c npx -a "my-pkg,serve,--stdio"   # add MCP server
-dotai skill add code-review -d "Code review guidelines"    # add skill
-dotai rule add api-conventions --always                     # add rule
-dotai cmd add deploy                                        # add slash command
-dotai config show                                           # view config
-```
-
-All commands auto-sync across every enabled tool — Claude, Gemini, Antigravity, and Copilot.
-
-### Also includes
-- **Spec-Driven Development (SDD)** — 8-phase workflow for spec-traced code generation
-- **AI-Driven Knowledge Base** — `dotai knowledge init` scaffolds the KB + `/learn` command; agents populate it
-- **Built-in `/git-stage-commit`** — Stage, generate commit message, and commit locally (no push)
-- **4 AI Tools** — Gemini CLI, Antigravity, Claude Code, GitHub Copilot
-
-## Why dotai?
-
-Without dotai, you juggle:
-
-```
-CLAUDE.md            ← Claude Code reads this
-GEMINI.md            ← Gemini CLI reads this
-.github/copilot-instructions.md  ← Copilot reads this
-.gemini/rules/       ← Antigravity reads this
-```
-
-With dotai:
-
-```
-.ai/AI.md  →  symlinked to all of the above
-```
-
-One file to write. Four tools that read it. Zero drift.
 
 ## Quick Start
 
 ```bash
-# Install globally
+# Install globally (Node.js >= 22)
 npm install -g @nbslabs/dotai
 
-# Initialize in your project
+# Initialize in your project (auto-detects stack & scripts)
 cd your-project
+dotai init --detect
+
+# Or restore from an existing .dotai.json after cloning
 dotai init
-
-# That's it — your .ai/ folder is ready and symlinks are created
 ```
 
-## How It Works
+Run `dotai` with no arguments at any time to see project health and the suggested next step.
 
-```
-.ai/                           Your source of truth (committed to git)
-├── AI.md               ──→    CLAUDE.md, GEMINI.md, AGENTS.md,
-│                               .github/copilot-instructions.md
-├── DOTAI.md                   Quick reference guide (this explains your setup)
-├── rules/              ──→    .claude/rules/, .gemini/rules/,
-│                               .agents/rules/
-├── commands/           ──→    .claude/commands/
-├── commands-gemini/    ──→    .gemini/commands/ (Gemini uses .toml format)
-├── skills/             ──→    .claude/skills/, .gemini/skills/,
-│                               .agents/skills/, .github/skills/
-├── workflows/          ──→    .agents/workflows/
-├── knowledge/          ──→    .claude/knowledge/, .gemini/knowledge/, .github/knowledge/
-├── settings/
-│   ├── claude.json     ──→    .claude/settings.json
-│   └── gemini.json     ──→    .gemini/settings.json
-└── ignore/
-    └── .aiignore       ──→    .geminiignore
-```
+## Highlights
 
-## Commands
-
-### Core Commands
-
-| Command | Description |
-|---|---|
-| `dotai init` | Scaffold `.ai/` directory, or restore from existing `.dotai.json` |
-| `dotai link [tools...]` | Create symlinks for specified or all configured tools |
-| `dotai unlink [tools...]` | Remove symlinks, optionally restore backed-up originals |
-| `dotai status` | Show the current state of every symlink |
-| `dotai add <tool>` | Add a new tool to an existing project |
-| `dotai remove <tool>` | Remove a tool and clean up its symlinks |
-| `dotai list` | List all supported tools and their link status |
-| `dotai sync` | Re-evaluate and repair all symlinks |
-| `dotai doctor` | Run diagnostics and auto-fix issues |
-| `dotai upgrade` | Update `.ai/` scaffold files to latest templates |
-
-### Resource Management (v3.1.0)
-
-| Command | Description |
-|---|---|
-| `dotai mcp add <name>` | Add an MCP server to all enabled tool settings |
-| `dotai mcp remove <name>` | Remove an MCP server from all settings files |
-| `dotai mcp list` | List all configured MCP servers across tools |
-| `dotai skill add <name>` | Create a skill package with SKILL.md template |
-| `dotai skill remove <name>` | Delete a skill package |
-| `dotai skill list` | List all skills with descriptions and tool linkage |
-| `dotai rule add <name>` | Create a coding rule file with frontmatter |
-| `dotai rule remove <name>` | Delete a rule file |
-| `dotai rule list` | List all rules with alwaysApply status |
-| `dotai cmd add <name>` | Create a slash command across all enabled tool formats |
-| `dotai cmd remove <name>` | Remove a command from all formats |
-| `dotai cmd list` | List all commands merged across tool formats |
-| `dotai config get <key>` | Read a config value from `.dotai.json` |
-| `dotai config set <key> <value>` | Set a config value |
-| `dotai config show` | Display full configuration |
-
-### SDD (Spec-Driven Development)
-
-| Command | Description |
-|---|---|
-| `dotai sdd init` | Scaffold SDD toolkit (skills, commands, templates) |
-| `dotai sdd new <name>` | Create a new feature directory from template |
-| `dotai sdd remove <name>` | Remove a feature and all its artifacts |
-| `dotai sdd list` | List all features and their current phase |
-| `dotai sdd status [name]` | Show detailed phase progress for a feature |
+- **Write once, compile per tool (`dotai build`)** — Author commands in `.ai/commands/*.md` and rules in `.ai/rules/*.md` once; `dotai build` generates Gemini `.toml`, Copilot `.prompt.md` & `.instructions.md` (`applyTo`), Antigravity workflows, and Cursor `.mdc`.
+- **Works out of the box on Windows** — Automatic link mode (`auto`) uses NTFS junctions for directories and falls back from file symlinks to NTFS hardlinks (zero drift, no Developer Mode or admin required) or managed copies (`--mode copy`).
+- **CI drift detection & git hooks (`dotai check`, `dotai hooks`)** — Catch broken links, stale compiled outputs, invalid JSON, leaked literal secrets, SDD coverage gaps, and context token bloat in CI or via reusable [GitHub Action](action/action.yml).
+- **SDD v2 (5 Phases, 3 Gates, 1 `/sdd` Command)** — Streamlined Spec-Driven Development with scale-adaptive tracks (`quick`, `standard`, `strict`), enforced `state.json` approval gates (`dotai sdd approve`), deterministic validation (`dotai sdd validate`), and single-file tasks. Works with or without `dotai init`.
+- **UI Annotate (`dotai annotate`)** — Mark UI changes right on a running page in Chrome (comment, area, inline text + screenshots) and click **Send to agent** — built-in Node.js bridge (no Python required), works with Claude, Antigravity, Gemini, and Copilot, with or without `dotai init` (including `--global`).
+- **Shareable Presets & Packs (`extends`, `dotai pack`)** — Share org-wide rules, skills, commands, and MCP baselines across repos, or install community skills with `dotai skill add <name> --from <local|github:owner/repo/path>`.
+- **Migrate in or eject out (`dotai import`, `dotai eject`)** — Import existing `.claude`, `.gemini`, `.github`, `.cursor`, `.windsurfrules`, and `.mcp.json` setups, or eject to clean standalone files with zero lock-in.
+- **Global & Monorepo Support** — `dotai init --global` for personal `~/.ai/` configs, and `dotai init --package apps/web` + `dotai status --recursive` for monorepos.
 
 ## Supported Tools
 
-| ID | Tool | Native Dir | What Gets Symlinked |
+<!-- BEGIN GENERATED:TOOLS -->
+| ID | Tool | Native Dir | What Gets Linked |
 |---|---|---|---|
-| `claude` | Claude Code | `.claude/` | AI.md, settings, commands, skills, **knowledge** |
-| `gemini` | Gemini CLI | `.gemini/` | AI.md, settings, commands (.toml), skills, ignore, **knowledge** |
-| `copilot` | GitHub Copilot | `.github/` | AI.md, prompts, instructions, skills, **knowledge** |
-| `antigravity` | Antigravity | `.gemini/` | AI.md, AGENTS.md, settings, rules, workflows, skills, **knowledge** |
+| `claude` | Claude Code | `.claude` | `CLAUDE.md`, `.claude/settings.json`, `.mcp.json`, `.claude/commands`, `.claude/skills`, `.claude/rules`, `.claude/knowledge` |
+| `gemini` | Gemini CLI | `.gemini` | `GEMINI.md`, `.gemini/settings.json`, `.gemini/commands`, `.gemini/skills`, `.geminiignore`, `.gemini/rules`, `.gemini/knowledge` |
+| `copilot` | GitHub Copilot | `.github` | `.github/copilot-instructions.md`, `.vscode/mcp.json`, `.github/instructions`, `.github/prompts`, `.github/skills`, `.github/knowledge` |
+| `antigravity` | Antigravity | `.gemini` | `GEMINI.md`, `AGENTS.md`, `.gemini/settings.json`, `.agents/rules`, `.agents/workflows`, `.agents/skills`, `.gemini/knowledge` |
 
-## Knowledge Base
+**Optional community tools** (`dotai add <id>`): `codex`, `cursor`, `windsurf`, `kiro`, `opencode`, `zed`, `cline`, plus custom tools via `"customTools"` in `.dotai.json`. See [docs/TOOL_MAPPINGS.md](docs/TOOL_MAPPINGS.md) for the full map.
+<!-- END GENERATED:TOOLS -->
 
-`dotai knowledge` creates a persistent codebase memory layer at `.ai/knowledge/` and equips your AI agents with the skills and commands to populate it.
+## Commands
+
+<!-- BEGIN GENERATED:COMMANDS -->
+| Command | Description |
+|---|---|
+| `dotai` | Show project summary and suggested next step [default] |
+| `dotai init` | Initialize .ai/ directory and create .dotai.json (supports --detect, --global, --package) |
+| `dotai link [tools..]` | Create links for one or all tools |
+| `dotai unlink [tools..]` | Remove links for one or all tools |
+| `dotai status` | Show the current state of all links (supports --recursive for monorepos) |
+| `dotai add <tool>` | Add a new tool to an already-initialized project |
+| `dotai remove <tool>` | Remove a tool from the project config and clean up links |
+| `dotai list` | List all supported tools and their status |
+| `dotai sync` | Re-evaluate and repair all links |
+| `dotai build` | Compile canonical .ai/commands/ and .ai/rules/ into native tool formats |
+| `dotai check` | CI & pre-commit drift check (links, compiled files, JSON, secrets, token budget) |
+| `dotai hooks <subcommand>` | Install or manage git hooks that keep dotai links synced automatically |
+| `dotai watch` | Watch .ai/ for changes, rebuild compiled tool formats, and keep links/copies synced |
+| `dotai doctor` | Diagnose and optionally auto-fix all problems |
+| `dotai stats` | Show estimated context token footprint for always-loaded AI files |
+| `dotai pack <subcommand>` | Manage shareable preset packs (`extends`) and export your .ai/ setup |
+| `dotai import` | Import existing native configs (.claude, .gemini, .github, .cursor, .windsurfrules, .mcp.json) into .ai/ |
+| `dotai eject` | Replace all dotai links with standalone real copies and remove .dotai.json (no lock-in) |
+| `dotai knowledge <subcommand>` | Manage persistent codebase knowledge base |
+| `dotai sdd <subcommand>` | Spec-Driven Development v2 toolkit (5 phases, 3 gates, 1 /sdd command) |
+| `dotai annotate` | Set up UI Annotate in this project or standalone/globally (or show live status) |
+| `dotai upgrade` | Update .ai/ scaffold files to the latest dotai templates |
+| `dotai mcp <subcommand>` | Manage and test MCP server configurations across all enabled tools |
+| `dotai skill <subcommand>` | Manage reusable skill packages in .ai/skills/ |
+| `dotai rule <subcommand>` | Manage coding rules in .ai/rules/ |
+| `dotai cmd <subcommand>` | Manage custom slash commands across all enabled tools |
+| `dotai config <subcommand>` | View and modify .dotai.json settings |
+| `dotai completion` | Generate shell completion script (bash/zsh) |
+<!-- END GENERATED:COMMANDS -->
+
+See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all subcommands and global flags (`--cwd`, `-g/--global`, `-q/--quiet`, `--json`).
+
+## Write-Once Commands & Rules (`dotai build`)
+
+Write a slash command once in `.ai/commands/deploy.md`:
+
+```markdown
+---
+description: Guide through deployment
+args: "<env>"
+tools: [claude, gemini, copilot, antigravity]
+---
+
+Run tests, build, then deploy to $ARGUMENTS.
+```
+
+Run `dotai build` (also runs automatically on `dotai link`, `dotai sync`, and `dotai watch`):
+- Translates `$ARGUMENTS` ↔ `{{args}}` ↔ `${input:args:<env>}`
+- Compiles `.ai/rules/*.md` (`alwaysApply` / `globs`) into Copilot `.ai/instructions/*.instructions.md` and Cursor `.ai/rules-cursor/*.mdc`
+- Use `dotai build --check` in CI to fail on stale generated files
+
+## Spec-Driven Development (SDD v2)
+
+SDD v2 streamlines spec-traced AI development into **5 phases**, **3 human gates**, and **1 `/sdd` router command**:
+
+```
+Phase 1: Specify  → Clarify Q&A + spec.md (REQ-001 IDs)   ── Gate: dotai sdd approve <name> spec
+Phase 2: Plan     → design.md + single-file tasks/*.md    ── Gate: dotai sdd approve <name> plan
+Phase 3: Build    → Per-task implement → test → verify → commit
+Phase 4: Review   → git diff + REQ traceability matrix    ── Gate: dotai sdd approve <name> review
+Phase 5: Close    → Update .ai/knowledge/ + ADR + archive
+```
+
+### Scale-Adaptive Tracks
+
+| Track | Best for | Phases | Gates |
+|---|---|---|---|
+| `quick` | Bugfixes & small changes (≤ 3 tasks) | Specify-lite → Build → Close | 1 (`spec`) |
+| `standard` | Typical features *(default)* | All 5 | 3 (`spec`, `plan`, `review`) |
+| `strict` | Security-critical or regulated work | All 5 + independent verification | 3 + per task |
 
 ### Quick Start
 
 ```bash
-dotai knowledge init   # scaffold knowledge dir + install /learn command
+dotai sdd init
+dotai sdd new user-auth --track standard --branch
+# Edit .ai/sdd/user-auth/idea.md, then inside your AI tool run:
+#   /sdd user-auth
+dotai sdd approve user-auth spec
+dotai sdd validate user-auth
+dotai sdd next user-auth
+dotai sdd archive user-auth
 ```
 
-Then ask your AI agent:
+Migrating from v3's 8-phase format? Run `dotai sdd migrate` to merge `.task.md` / `.plan.md` / `.evaluation.md` / `.result.md` into v2 single-file tasks + `state.json`.
 
+## UI Annotate (Visual Browser-to-Agent Edits)
+
+Point at a running page in Chrome instead of describing UI tweaks in prose. No Python required — dotai ships the Node.js bridge and Chrome MV3 extension out of the box.
+
+```bash
+# 1. Enable once per project (or choose it during `dotai init`)
+dotai annotate
+
+# 2. Load ~/.ui-annotate/extension in chrome://extensions (once per machine; printed above)
+
+# 3. Inside your AI agent, run:
+#    /ui-annotate
+#    Then click the Chrome toolbar icon (or Alt+Shift+A), mark changes, and click "Send to agent".
 ```
-/learn
+
+- Run `dotai annotate` again anytime to check bridge, extension, listening sessions, and recent batches.
+- Run `dotai annotate --off` to remove the skill/command from a project (batches in `~/.ui-annotate` are kept).
+- Configure optional rebuild commands in `.dotai.json` under `"annotate": { "rebuild": ["npm run build"] }` (or `.ui-annotate.json`).
+- Keep UI Annotate off production sites by adding `{"deny": ["*.example.com"]}` to `~/.ui-annotate/config.json`.
+
+## Knowledge Base & MCP Server
+
+```bash
+dotai knowledge init      # Scaffold .ai/knowledge/, scan skill, and /learn
+dotai knowledge lint      # Flag stale file paths & duplicate entries
+dotai knowledge compact   # Deduplicate repeated entries
+dotai knowledge status    # Show knowledge base health
 ```
 
-The `/learn` command instructs the agent to deeply analyze your codebase and persist findings (architecture, patterns, gotchas) into `.ai/knowledge/`.
-
-### How It Works
-
-1. **`dotai knowledge init`** creates:
-   - `knowledge/` directory with skeleton files (INDEX.md, patterns.md, gotchas.md, changelog.md)
-   - `skills/knowledge-scan-skill/SKILL.md` — instructs agents how to perform deep analysis
-   - `/learn` slash command for each enabled tool (Claude, Gemini, Antigravity, Copilot)
-
-2. **Your AI agent does the rest** — using MCP tools (`knowledge_explore`, `knowledge_append`, `knowledge_populate_ai_md`) or by reading the skill directly. The agent understands semantics — it identifies patterns, gotchas, and architectural decisions that no static scanner can.
-
-> **Why AI-driven?** CLI scanners extract exports and file structure, but they miss *context* — why something is designed a certain way, what not to do, hidden dependencies. AI agents understand semantics and produce dramatically better knowledge.
-
-### Knowledge Commands
-
-| Command | Description |
-|---|---|
-| `dotai knowledge init` | Scaffold knowledge directory + /learn command + scan skill |
-| `dotai knowledge serve` | MCP stdio server (runs independently, no init required) |
-| `dotai knowledge status` | Show knowledge base health |
-| `dotai knowledge clean` | Delete knowledge base for fresh start |
-
-### MCP Integration
-
-The MCP server runs **independently** — no `dotai init` required. It auto-creates
-the knowledge directory if missing. Add to `.ai/settings/claude.json`:
+- Use `/learn` in your AI tool for a deep codebase scan, or `/remember <finding>` to persist a single discovery.
+- MCP config is automatically written as valid, portable JSON for Claude (`.mcp.json`), Gemini/Antigravity (`.gemini/settings.json`), and Copilot (`.vscode/mcp.json`):
 
 ```json
 {
   "mcpServers": {
     "dotai-knowledge": {
       "command": "npx",
-      "args": ["dotai", "knowledge", "serve", "--stdio"]
+      "args": ["-y", "@nbslabs/dotai", "knowledge", "serve", "--stdio"]
     }
   }
 }
 ```
 
-> **IDE tools (Antigravity)**: Add `"--project", "/path/to/your/project"`
-> to the `args` array. IDE-spawned processes may not use your project as the working directory.
-
-Agents then have access to 7 MCP tools:
-
-| Tool | Direction | Description |
-|------|-----------|-------------|
-| `knowledge_query` | 📖 Read | Search the knowledge base by keyword |
-| `knowledge_get_module` | 📖 Read | Get full summary of a specific module |
-| `knowledge_list_modules` | 📖 Read | List all indexed modules |
-| `knowledge_recent_changes` | 📖 Read | Get recent codebase changes |
-| `knowledge_append` | Write | Persist a finding (auto-creates missing files) |
-| `knowledge_explore` | 📖 Read | Read source files for deep AI analysis |
-| `knowledge_populate_ai_md` | ✏️ Write | Update AI.md project sections from codebase analysis |
-
-### Auto-Persist: How Agents Write Back
-
-The `AI.md` template includes a **mandatory auto-persist rule**. When an agent
-reads or modifies code and discovers something non-obvious (a gotcha, a hidden
-dependency, a pattern), it is instructed to **immediately** call `knowledge_append`
-without waiting for user prompts.
-
-Persistence happens during the session as a side-effect of work — not at session
-close. This means knowledge accumulates across conversations automatically:
-
-```
-Session 1:  Agent discovers 10 things → persists 8 → knowledge base grows
-Session 2:  Agent reads knowledge → starts smart → discovers more → persists again
-Session 3:  Even richer context from line one
-```
-
-Agents can also be prompted explicitly:
-```
-/learn The PaymentService.processRefund() requires ROLE_ADMIN — calling without it throws 403 silently
-```
-
-### Troubleshooting: nvm + IDE-based tools
-
-If Node.js is installed via **nvm**, IDE-spawned tools (Antigravity) can't find `npx`
-because they don't load `.bashrc`. Use the full path + explicit `env` in your settings JSON:
-
-```json
-{
-  "mcpServers": {
-    "dotai-knowledge": {
-      "command": "/home/YOUR_USER/.nvm/versions/node/vXX.XX.X/bin/npx",
-      "args": ["dotai", "knowledge", "serve", "--stdio", "--project", "/path/to/your/project"],
-      "env": {
-        "PATH": "/home/YOUR_USER/.nvm/versions/node/vXX.XX.X/bin:/usr/local/bin:/usr/bin:/bin"
-      }
-    }
-  }
-}
-```
-
-Find your path: `which npx`
-
-### Developer Workflow
-
-**One-time setup:**
-```bash
-dotai init                        # 1. create .ai/ + symlinks
-dotai knowledge init              # 2. scaffold knowledge + /learn command
-# 3. Ask your agent: /learn
-```
-
-**Daily workflow:**
-```
-Code normally → Open AI agent → reads knowledge → starts smart
-→ discovers more → auto-persists via knowledge_append
-```
-
-## SDD Toolkit
-
-`dotai sdd` brings Spec-Driven Development (SDD) to your project — a structured workflow where every piece of AI-generated code traces back to a human-reviewed specification.
-
-### The 8-Phase Workflow
-
-```
-Phase 1: Initiate     → Human writes idea.md
-Phase 2: Specify      → Agent generates requirements.md       ← Human review
-Phase 3: Decompose    → Agent breaks into tasks/*.task.md     ← Human review
-Phase 4: Plan         → Agent generates plans + evaluation    ← Human review
-Phase 5: Implement    → Agent implements following the plan
-Phase 6: Evaluate     → Agent verifies against acceptance criteria
-Phase 7: Review       → Agent produces holistic code review   ← Human review
-Phase 8: Context-sync → Agent updates .ai/knowledge/
-```
-
-### Quick Start
+Test any configured MCP server from the terminal:
 
 ```bash
-# 1. Initialize SDD toolkit
-dotai sdd init
-
-# 2. Create a new feature
-dotai sdd new user-authentication
-
-# 3. Write your idea
-# Edit .ai/sdd/user-authentication/idea.md
-
-# 4. Run phases using your AI tool's native commands:
-#    Claude: /sdd-specify user-authentication
-#    Gemini: /sdd-specify user-authentication
-#    Copilot: Use prompt sdd-specify
-#    Antigravity: Use workflow sdd-specify
+dotai mcp add github -e GITHUB_TOKEN -- npx -y @modelcontextprotocol/server-github
+dotai mcp test github
 ```
-
-### SDD Commands
-
-| Command | Description |
-|---|---|
-| `dotai sdd init` | Scaffold skills, templates, and 28 cross-tool commands |
-| `dotai sdd init --force` | Re-write skills and commands (preserves feature dirs) |
-| `dotai sdd new <name>` | Create a new feature directory from template |
-| `dotai sdd list` | List all features with their current phase |
-| `dotai sdd status [name]` | Show phase-by-phase progress for a feature |
-
-### Cross-Tool Phase Commands
-
-SDD generates native commands for all 4 supported tools:
-
-| Phase | Claude / Gemini | Copilot | Antigravity |
-|---|---|---|---|
-| Specify | `/sdd-specify` | Prompt `sdd-specify` | Workflow `sdd-specify` |
-| Decompose | `/sdd-decompose` | Prompt `sdd-decompose` | Workflow `sdd-decompose` |
-| Plan | `/sdd-plan` | Prompt `sdd-plan` | Workflow `sdd-plan` |
-| Implement | `/sdd-implement` | Prompt `sdd-implement` | Workflow `sdd-implement` |
-| Evaluate | `/sdd-evaluate` | Prompt `sdd-evaluate` | Workflow `sdd-evaluate` |
-| Review | `/sdd-review` | Prompt `sdd-review` | Workflow `sdd-review` |
-| Sync | `/sdd-sync` | Prompt `sdd-sync` | Workflow `sdd-sync` |
-
-### Running Phase Commands
-
-The argument to every phase command is the **feature name** — not an individual file:
-
-```bash
-# Claude / Gemini CLI:
-/sdd-implement user-authentication
-
-# If you omit the name, the agent lists features and asks:
-/sdd-implement
-```
-
-**How each phase processes work:**
-
-| Phase | Scope | Behavior |
-|-------|-------|----------|
-| Specify | Entire feature | Reads `idea.md`, produces one `requirements.md` |
-| Decompose | Entire feature | Reads `requirements.md`, produces **all** task files at once |
-| Plan | Entire feature | Generates plans **and** evaluation criteria for **all** tasks in one shot |
-| Implement | **One task** | Implements the lowest-indexed incomplete task, then **stops and waits** |
-| Evaluate | **One task** | Evaluates the most recently implemented task — PASS → next, FAIL → retry |
-| Review | Entire feature | Holistic review of the **complete** implementation |
-| Sync | Entire feature | Updates knowledge base with all decisions and patterns |
-
-> **Implement and Evaluate are sequential by design.** The agent works on one task at
-> a time so you can inspect progress between tasks. Run `/sdd-implement` again to
-> advance to the next task. If evaluation fails, the agent retries the same task
-> automatically before moving on.
-
-
-
-```
-.ai/sdd/my-feature/
-├── idea.md                        ← Phase 1: you write this
-├── requirements.md                ← Phase 2: agent generates
-├── tasks/
-│   ├── 01_user_auth.task.md       ← Phase 3: agent generates
-│   └── 02_api_routes.task.md
-├── plans/
-│   ├── 01_user_auth.plan.md       ← Phase 4: agent generates
-│   └── 02_api_routes.plan.md
-├── evaluation/
-│   ├── 01_user_auth.evaluation.md ← Phase 4: acceptance criteria
-│   ├── 01_user_auth.result.md     ← Phase 6: pass/fail verdict
-│   └── ...
-└── code-review.md                 ← Phase 7: holistic review
-```
-
-## Resource Management
-
-`dotai` v3.1.0 introduces CLI commands to manage all `.ai/` resources without manually editing files.
-
-### MCP Servers
-
-Add, remove, and list MCP server configurations across all enabled tool settings files.
-
-```bash
-# Add an MCP server to all tools
-dotai mcp add my-server -c npx -a "@my-org/server,serve,--stdio"
-
-# Add with environment variables
-dotai mcp add db-server -c npx -a "db-mcp,--stdio" -e "DB_URL=postgres://localhost:5432/mydb"
-
-# Add to only Claude
-dotai mcp add claude-only-server -c npx -a "my-pkg" --tool claude
-
-# List all configured servers
-dotai mcp list
-
-# Remove a server
-dotai mcp remove my-server
-```
-
-### Skills
-
-Create and manage reusable skill packages in `.ai/skills/`.
-
-```bash
-dotai skill add code-review -d "Code review checklist"
-dotai skill list
-dotai skill remove code-review
-```
-
-### Rules
-
-Manage coding rule files in `.ai/rules/` with YAML frontmatter.
-
-```bash
-dotai rule add api-conventions --always    # always apply
-dotai rule add testing-guidelines          # on-demand
-dotai rule list
-```
-
-### Slash Commands
-
-Create cross-tool slash commands. `dotai cmd add` creates format-appropriate files for every enabled tool:
-
-| Tool | Directory | Format |
-|---|---|---|
-| Claude Code | `commands/` | `.md` |
-| Gemini CLI | `commands-gemini/` | `.toml` |
-| Antigravity | `workflows/` | `.md` |
-| Copilot | `prompts/` | `.prompt.md` |
-
-```bash
-dotai cmd add deploy         # creates files for all enabled tools
-dotai cmd list               # shows commands merged across formats
-dotai cmd remove deploy      # removes from all formats
-```
-
-### Built-in Slash Commands
-
-`dotai init` automatically creates these slash commands for all enabled tools:
-
-| Command | Description |
-|---|---|
-| `/review` | Review code changes and provide feedback |
-| `/deploy` | Guide through the deployment process |
-| `/learn` | Deep codebase scan — populate `.ai/knowledge/` |
-| `/git-stage-commit` | Stage all changes, generate commit message, commit locally (no push) |
-
-`/git-stage-commit` also checks whether the knowledge base has been populated — if `.ai/knowledge/` exists but is empty, it runs the `/learn` flow first.
-
-### Config
-
-View and modify `.dotai.json` settings directly.
-
-```bash
-dotai config show            # dump full config
-dotai config get tools       # get a specific key
-dotai config set aiDir .ai   # set a value (restricted keys)
-```
-
-## Usage
-
-### Initialize a new project (interactive)
-```bash
-dotai init
-```
-
-> **Note:** If you have existing `CLAUDE.md`, `GEMINI.md`, or
-> `.github/copilot-instructions.md` files, `dotai init` automatically detects them
-> and imports their content into `.ai/AI.md` — nothing is lost.
-
-### Initialize with defaults (selects all tools)
-```bash
-dotai init --yes
-```
-
-### Restore from `.dotai.json` after cloning
-```bash
-# If .dotai.json exists, dotai init reads it and sets up everything automatically
-dotai init
-```
-
-### Initialize with specific tools
-```bash
-dotai init --tools claude,gemini,copilot
-```
-
-### Check symlink health
-```bash
-dotai status
-```
-
-### Fix broken symlinks
-```bash
-dotai doctor --fix
-```
-
-### Add a new tool later
-```bash
-dotai add copilot
-```
-
-### Force re-link (backs up and replaces existing files)
-```bash
-dotai link --force --backup
-```
-
-### Remove a tool
-```bash
-dotai remove gemini
-```
-
-### Upgrade scaffold files to latest version
-```bash
-dotai upgrade              # smart update — new files, stale cleanup, manual review
-dotai upgrade --dry-run    # preview without changes
-dotai upgrade --force      # overwrite ALL files (destructive)
-```
-
-`upgrade` creates new template files, auto-updates reference docs, removes obsolete files from previous versions, and saves user-modified files to `_upgrade/` for manual review.
-
-## The `.ai/AI.md` File
-
-This is the heart of dotai. Write your project context once:
-
-```markdown
-# AI Instructions — MyProject
-
-## Architecture
-- src/api/       — REST API routes (Express.js)
-- src/services/  — Business logic layer
-- src/models/    — Database models (Prisma)
-
-## Tech Stack
-- TypeScript 5.x, Node.js 20, PostgreSQL 16
-
-## Key Commands
-| Action | Command |
-|--------|---------|
-| Dev    | `npm run dev` |
-| Test   | `npm test`    |
-| Build  | `npm run build` |
-
-## Important Constraints
-- NEVER use `any` type
-- ALWAYS run tests before committing
-```
-
-Every AI tool sees this content through its own native config path.
 
 ## Platform Support
 
-| Platform | Symlink Type | Notes |
+| Platform | Default Link Strategy (`--mode auto`) | Notes |
 |---|---|---|
-| macOS / Linux | Standard symlinks | Works out of the box |
-| Windows 10+ | NTFS junctions (dirs) + symlinks (files) | No admin privileges needed |
+| macOS / Linux | Relative symlinks (files & dirs) | Works out of the box |
+| Windows 10/11 | NTFS junctions (dirs) + symlinks, falling back to NTFS hardlinks (same volume, zero drift) or managed copies | **No admin or Developer Mode required.** Use `--mode copy` for managed copies anywhere. |
 
-All symlinks use **relative paths** for portability — move or clone the repo anywhere and `dotai link` recreates everything.
+Run `dotai doctor --env` to check Node/nvm PATH resolution, `npx`, Windows Developer Mode, and `git core.symlinks`.
 
-## After Cloning
-
-When a teammate clones the repo, they just run:
+## CI & Git Hooks
 
 ```bash
-npm install -g @nbslabs/dotai  # if not already installed
-dotai init            # reads .dotai.json, scaffolds missing files, links everything
+# Auto-sync links after git checkout / merge
+dotai hooks install
+
+# Run full CI gate (links, compiled drift, JSON, secrets, SDD validation, token budget)
+dotai check
 ```
 
-`dotai init` detects the existing `.dotai.json` and automatically sets up the project — no prompts, no tool selection. Just like `npm install` reads `package.json`.
+Or use the composite GitHub Action in `.github/workflows/`:
 
-## Git Integration
+```yaml
+- uses: nbslabs/dotai-cli/action@main
+  with:
+    budget: '4000'
+```
 
-- ✅ **Commit** the `.ai/` directory — it is your source of truth
-- ✅ **Commit** `.dotai.json` — it tracks which tools are configured
-- ❌ **Don't commit** `.claude/`, `.gemini/`, etc. — dotai adds them to `.gitignore` automatically
+## Development & Contributing
 
-## Development
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, adding new AI tools, editing templates, and running `npm run docs:generate`.
 
 ```bash
-git clone https://github.com/nbslabs/dotai-cli.git
-cd dotai-cli
 npm install
-npm run dev     # Watch mode (rebuilds on save)
-npm test        # Run test suite (Vitest)
-npm run build   # Production build
-npm run lint    # TypeScript type check
+npm run lint     # tsc --noEmit
+npm run build    # tsup bundle
+npm test         # Vitest unit + CLI integration suite
 ```
-
-## Contributing
-
-Contributions are welcome! Please open an issue first to discuss what you'd like to change.
-
-1. Fork the repo
-2. Create a feature branch (`git checkout -b feature/amazing-thing`)
-3. Commit your changes (`git commit -m 'Add amazing thing'`)
-4. Push to the branch (`git push origin feature/amazing-thing`)
-5. Open a Pull Request
 
 ## License
 

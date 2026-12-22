@@ -1,7 +1,17 @@
 import { join, resolve } from 'path'
+import { homedir } from 'os'
 import { readJsonFile, writeJsonFile, pathExists } from '../utils/fs'
 import { VERSION } from '../version'
 import type { KnowledgeConfig } from './knowledge/types'
+import type { LinkMode } from './symlink'
+import type { CustomToolDefinition } from './registry'
+
+import type { RebuildStep } from '../annotate/rebuild'
+
+export interface AnnotateConfig {
+  enabled: boolean
+  rebuild?: RebuildStep[]
+}
 
 export interface SddConfig {
   enabled: boolean
@@ -15,16 +25,26 @@ export interface ToolLinkState {
 
 export interface DotAiConfig {
   version: string
-  scaffoldVersion?: string       // dotai version that last ran init/upgrade
+  scaffoldVersion?: string              // dotai version that last ran init/upgrade
   tools: string[]
   aiDir: string
   gitignore: boolean
+  linkMode?: LinkMode                   // 'auto' (default) | 'symlink' | 'copy'
+  global?: boolean                      // true when initialized in ~/.ai/
+  extends?: string[]                    // shareable presets/packs (local path or github:owner/repo[/path][@ref])
+  packages?: string[]                   // monorepo sub-packages initialized with dotai
+  customTools?: CustomToolDefinition[]  // user-defined custom AI tool definitions
   links: Record<string, ToolLinkState>
-  knowledge?: KnowledgeConfig    // optional for backward compat
-  sdd?: SddConfig                // optional for backward compat
+  knowledge?: KnowledgeConfig
+  sdd?: SddConfig
+  annotate?: AnnotateConfig
 }
 
 const CONFIG_FILE = '.dotai.json'
+
+export function getGlobalRoot(): string {
+  return resolve(process.env.DOTAI_HOME || homedir())
+}
 
 export function getConfigPath(projectRoot: string): string {
   return join(projectRoot, CONFIG_FILE)
@@ -44,7 +64,7 @@ export async function writeConfig(projectRoot: string, config: DotAiConfig): Pro
   await writeJsonFile(configPath, config)
 }
 
-export function createDefaultConfig(tools: string[], aiDir = '.ai'): DotAiConfig {
+export function createDefaultConfig(tools: string[], aiDir = '.ai', linkMode: LinkMode = 'auto'): DotAiConfig {
   const links: Record<string, ToolLinkState> = {}
   for (const tool of tools) {
     links[tool] = { linked: false }
@@ -54,6 +74,7 @@ export function createDefaultConfig(tools: string[], aiDir = '.ai'): DotAiConfig
     tools,
     aiDir,
     gitignore: true,
+    linkMode,
     links,
   }
 }
@@ -71,45 +92,38 @@ export function markToolUnlinked(config: DotAiConfig, toolId: string): void {
   }
 }
 
-/**
- * Walk up the directory tree looking for .dotai.json or .git.
- * Returns the directory containing .dotai.json if found, otherwise the .git root.
- */
 export async function findProjectRoot(startDir?: string): Promise<string | null> {
-  let dir = startDir || process.cwd()
-  const root = '/'
+  const initial = resolve(startDir || process.cwd())
+  let dir = initial
+  let gitRoot: string | null = null
 
   while (true) {
-    // Check for .dotai.json first
     if (await pathExists(join(dir, CONFIG_FILE))) {
       return dir
     }
 
-    // Check for .git as fallback root
-    if (await pathExists(join(dir, '.git'))) {
-      return dir
+    if (!gitRoot && (await pathExists(join(dir, '.git')))) {
+      gitRoot = dir
     }
 
     const parent = resolve(dir, '..')
-    if (parent === dir || dir === root) {
+    if (parent === dir) {
       break
     }
     dir = parent
   }
 
-  // If nothing found, use cwd
-  return process.cwd()
+  return gitRoot ?? initial
 }
 
 export function getKnowledgeConfig(config: DotAiConfig): KnowledgeConfig {
-  return config.knowledge ?? {
-    enabled: false,
-    scanDepth: 2,
-    excludePatterns: [],
-    autoUpdateOnCommit: false,
-  }
+  return config.knowledge ?? { enabled: false }
 }
 
 export function getSddConfig(config: DotAiConfig): SddConfig {
   return config.sdd ?? { enabled: false }
+}
+
+export function getAnnotateConfig(config: DotAiConfig): AnnotateConfig {
+  return config.annotate ?? { enabled: false }
 }

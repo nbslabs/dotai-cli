@@ -1,0 +1,19 @@
+name: Request AI Tool Support
+description: Request built-in support for another AI coding tool in the registry
+title: "[Tool]: "
+labels: ["tool-support"]
+body:
+  - type: input
+    id: tool_name
+    attributes:
+      label: Tool name & docs URL
+      placeholder: "e.g. Amp — https://ampcode.com/docs"
+    validations:
+      required: true
+  - type: textarea
+    id: paths
+    attributes:
+      label: Native config paths
+      description: List the project and global paths the tool reads (instructions, rules, commands/prompts, skills, MCP JSON).
+    validations:
+      required: true
