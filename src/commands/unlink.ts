@@ -1,20 +1,19 @@
 import type { CommandModule } from 'yargs'
-import { join } from 'path'
 import { logger } from '../utils/logger'
-import { readConfig, writeConfig, markToolUnlinked } from '../core/config'
-import { getToolById, isValidToolId } from '../core/registry'
-import { removeSymlink } from '../core/symlink'
+import { writeConfig, markToolUnlinked } from '../core/config'
+import { isKnownToolId } from '../core/registry'
+import { planSafeUnlinks, applyUnlinkPlan } from '../core/link-planner'
+import { withProject, type GlobalFlags } from '../utils/command'
 
-interface UnlinkArgs {
+interface UnlinkArgs extends GlobalFlags {
   tools?: string[]
   restore?: boolean
-  'no-restore'?: boolean
   'dry-run'?: boolean
 }
 
 export const unlinkCommand: CommandModule<{}, UnlinkArgs> = {
   command: 'unlink [tools..]',
-  describe: 'Remove symlinks for one or all tools',
+  describe: 'Remove links for one or all tools',
   builder: (yargs) =>
     yargs
       .positional('tools', {
@@ -24,90 +23,74 @@ export const unlinkCommand: CommandModule<{}, UnlinkArgs> = {
       })
       .option('restore', {
         type: 'boolean',
-        description: 'Restore .dotai.bak backups after unlinking',
         default: true,
-      })
-      .option('no-restore', {
-        type: 'boolean',
-        description: 'Remove symlinks only, do not restore backups',
+        description: 'Restore .dotai.bak backups after unlinking (use --no-restore to skip)',
       })
       .option('dry-run', {
         type: 'boolean',
         description: 'Show what would be unlinked',
       }),
 
-  handler: async (argv) => {
-    try {
-      const projectRoot = process.cwd()
-      const config = await readConfig(projectRoot)
+  handler: withProject<UnlinkArgs>('Unlink', async ({ projectRoot, config }, argv) => {
+    const dryRun = Boolean(argv['dry-run'])
+    const restore = argv.restore !== false
+    const mode = config.linkMode || 'auto'
 
-      if (!config) {
-        logger.error('No .dotai.json found. Run `dotai init` first.')
+    const unlinkingAll = !argv.tools || argv.tools.length === 0
+    const toolIds = unlinkingAll ? config.tools : argv.tools!
+
+    for (const id of toolIds) {
+      if (!isKnownToolId(id, config.customTools)) {
+        logger.error(`Unknown tool: ${id}`)
         process.exit(1)
-        return
       }
+    }
 
-      const dryRun = argv['dry-run'] || false
-      const restore = argv['no-restore'] ? false : argv.restore !== false
+    logger.title('dotai unlink')
+    logger.newline()
 
-      const toolIds = argv.tools && argv.tools.length > 0 ? argv.tools : config.tools
+    // Protect shared targets owned by remaining linked tools when unlinking a subset
+    const remainingTools = unlinkingAll
+      ? []
+      : config.tools.filter((id) => !toolIds.includes(id) && config.links[id]?.linked)
+    const plan = planSafeUnlinks(projectRoot, config, toolIds, remainingTools)
+    const results = await applyUnlinkPlan(plan, { restore, dryRun, mode })
 
-      for (const id of toolIds) {
-        if (!isValidToolId(id)) {
-          logger.error(`Unknown tool: ${id}`)
-          process.exit(1)
-          return
-        }
+    let unlinkedCount = 0
+    let skippedCount = 0
+
+    for (const { link, result } of results) {
+      switch (result.status) {
+        case 'removed':
+          logger.success(`Unlinked ${link.relTarget}`)
+          unlinkedCount++
+          break
+        case 'dry-run':
+          logger.info(`[DRY RUN] Would unlink ${link.relTarget}`)
+          unlinkedCount++
+          break
+        case 'skipped':
+          logger.dim(`${link.relTarget} (${result.message})`)
+          skippedCount++
+          break
+        case 'error':
+          logger.error(`${link.relTarget}: ${result.message}`)
+          break
       }
+    }
 
-      logger.title('dotai unlink')
-      logger.newline()
-
-      let unlinkedCount = 0
-      let skippedCount = 0
-
+    if (!dryRun) {
       for (const toolId of toolIds) {
-        const tool = getToolById(toolId)
-        if (!tool) continue
-
-        for (const link of tool.links) {
-          const target = join(projectRoot, link.target)
-          const result = await removeSymlink(target, { restore, dryRun })
-
-          switch (result.status) {
-            case 'created':
-              logger.success(`Unlinked ${link.target}`)
-              unlinkedCount++
-              break
-            case 'dry-run':
-              logger.info(`[DRY RUN] Would unlink ${link.target}`)
-              unlinkedCount++
-              break
-            case 'skipped':
-              logger.dim(`${link.target} (${result.message})`)
-              skippedCount++
-              break
-            case 'error':
-              logger.error(`${link.target}: ${result.message}`)
-              break
-          }
-        }
-
-        if (!dryRun) {
-          markToolUnlinked(config, toolId)
-        }
+        markToolUnlinked(config, toolId)
       }
+      await writeConfig(projectRoot, config)
+    }
 
-      if (!dryRun) {
-        await writeConfig(projectRoot, config)
-      }
-
+    if (argv.json) {
+      console.log(JSON.stringify({ unlinked: unlinkedCount, skipped: skippedCount }, null, 2))
+    } else {
       logger.newline()
       logger.dim(`${unlinkedCount} unlinked  ${skippedCount} skipped`)
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err)
-      logger.error(`Unlink failed: ${message}`)
-      process.exit(1)
     }
-  },
+  }),
 }

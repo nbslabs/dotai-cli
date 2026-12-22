@@ -1,19 +1,21 @@
 import type { CommandModule } from 'yargs'
-import { join } from 'path'
 import { logger } from '../utils/logger'
-import { readConfig, writeConfig, markToolLinked, markToolUnlinked } from '../core/config'
-import { getToolById, isValidToolId } from '../core/registry'
-import { createSymlink, removeSymlink, verifySymlink } from '../core/symlink'
-import { pathExists } from '../utils/fs'
+import { writeConfig, markToolLinked } from '../core/config'
+import { isKnownToolId } from '../core/registry'
+import { createSymlink, removeSymlink } from '../core/symlink'
+import { planLinks, planSafeUnlinks, verifyLinkPlan } from '../core/link-planner'
+import { compileProject } from '../core/compiler'
+import { withProject, type GlobalFlags } from '../utils/command'
 
-interface SyncArgs {
+interface SyncArgs extends GlobalFlags {
   tools?: string
+  build?: boolean
   'dry-run'?: boolean
 }
 
 export const syncCommand: CommandModule<{}, SyncArgs> = {
   command: 'sync',
-  describe: 'Re-evaluate and repair all symlinks',
+  describe: 'Re-evaluate and repair all links',
   builder: (yargs) =>
     yargs
       .option('tools', {
@@ -23,119 +25,125 @@ export const syncCommand: CommandModule<{}, SyncArgs> = {
       .option('dry-run', {
         type: 'boolean',
         description: 'Show what would change',
+      })
+      .option('build', {
+        type: 'boolean',
+        default: true,
+        description: 'Compile canonical commands/rules before syncing (use --no-build to skip)',
       }),
 
-  handler: async (argv) => {
-    try {
-      const projectRoot = process.cwd()
-      const config = await readConfig(projectRoot)
+  handler: withProject<SyncArgs>('Sync', async ({ projectRoot, config, aiPath }, argv) => {
+    const dryRun = Boolean(argv['dry-run'])
+    const mode = config.linkMode || 'auto'
+    const requestedTools = argv.tools
+      ? argv.tools.split(',').map((t) => t.trim()).filter(Boolean)
+      : config.tools
 
-      if (!config) {
-        logger.error('No .dotai.json found. Run `dotai init` first.')
-        process.exit(1)
-        return
+    if (!dryRun && argv.build !== false) {
+      await compileProject(aiPath, config.tools)
+    }
+
+    logger.title('dotai sync')
+    logger.newline()
+
+    let fixed = 0
+    let removed = 0
+    let unchanged = 0
+    let blocked = 0
+
+    const validRequested: string[] = []
+    for (const id of requestedTools) {
+      if (!isKnownToolId(id, config.customTools)) {
+        logger.warn(`Unknown tool: ${id}, skipping`)
+      } else {
+        validRequested.push(id)
       }
+    }
 
-      const dryRun = argv['dry-run'] || false
-      const toolIds = argv.tools
-        ? argv.tools.split(',').map((t) => t.trim())
-        : config.tools
+    const configuredToSync = validRequested.filter((id) => config.tools.includes(id))
+    const unconfiguredToClean = validRequested.filter((id) => !config.tools.includes(id))
 
-      logger.title('dotai sync')
-      logger.newline()
-
-      let fixed = 0
-      let removed = 0
-      let unchanged = 0
-
-      for (const toolId of toolIds) {
-        if (!isValidToolId(toolId)) {
-          logger.warn(`Unknown tool: ${toolId}, skipping`)
-          continue
+    // 1. Clean stale links for unconfigured tools (NEVER touching targets owned by configured tools)
+    if (unconfiguredToClean.length > 0) {
+      const safeStalePlan = planSafeUnlinks(projectRoot, config, unconfiguredToClean, config.tools)
+      const verifiedStale = await verifyLinkPlan(safeStalePlan, { mode })
+      for (const { link, status } of verifiedStale) {
+        if (status.status === 'valid' || status.status === 'broken') {
+          if (dryRun) {
+            logger.info(`[DRY RUN] Would remove stale link: ${link.relTarget}`)
+          } else {
+            await removeSymlink(link.target, { expectedSource: link.source, mode })
+            logger.success(`Removed stale link: ${link.relTarget}`)
+          }
+          removed++
         }
+      }
+    }
 
-        const tool = getToolById(toolId)!
-        const aiPath = join(projectRoot, config.aiDir)
-        const isConfigured = config.tools.includes(toolId)
+    // 2. Verify and fix configured tools (deduplicated + parallel verify)
+    const plan = planLinks(projectRoot, config, configuredToSync)
+    const verified = await verifyLinkPlan(plan, { mode })
+    const toolHasLinks = new Map<string, boolean>()
 
-        if (!isConfigured) {
-          // Tool not in config — remove stale symlinks
-          for (const link of tool.links) {
-            const target = join(projectRoot, link.target)
-            const status = await verifySymlink(target, join(aiPath, link.source))
-            if (status.status === 'valid') {
-              if (dryRun) {
-                logger.info(`[DRY RUN] Would remove stale link: ${link.target}`)
-              } else {
-                await removeSymlink(target)
-                logger.success(`Removed stale link: ${link.target}`)
-              }
-              removed++
+    for (const { link, status, sourceExists } of verified) {
+      if (!link.required && !sourceExists) continue
+
+      switch (status.status) {
+        case 'valid':
+          unchanged++
+          for (const o of link.owners) toolHasLinks.set(o, true)
+          break
+        case 'missing':
+        case 'broken':
+        case 'wrong-target':
+        case 'stale-copy':
+          if (dryRun) {
+            logger.info(`[DRY RUN] Would fix: ${link.relTarget} → ${link.relSource}`)
+            fixed++
+          } else {
+            if (status.status !== 'missing' && status.status !== 'stale-copy') {
+              await removeSymlink(link.target, { restore: false, expectedSource: link.source, mode })
+            }
+            const res = await createSymlink(link.source, link.target, {
+              force: true,
+              backup: false,
+              mode,
+            })
+            if (res.status === 'created' || res.status === 'backed-up-and-created' || res.status === 'already-linked') {
+              logger.success(`Fixed: ${link.relTarget} → ${link.relSource}`)
+              fixed++
+              for (const o of link.owners) toolHasLinks.set(o, true)
+            } else {
+              logger.error(`Failed to fix ${link.relTarget}: ${res.message}`, 'windows-symlinks')
+              blocked++
             }
           }
-          continue
-        }
+          break
+        case 'not-symlink':
+          logger.warn(`${link.relTarget} is a real file, not a link. Use \`dotai link --force\` to replace.`)
+          blocked++
+          break
+      }
+    }
 
-        // Tool is configured — verify and fix links
-        let toolHasLinks = false
-        for (const link of tool.links) {
-          const source = join(aiPath, link.source)
-          const target = join(projectRoot, link.target)
-
-          // Skip if source doesn't exist and not required
-          if (!link.required && !(await pathExists(source))) {
-            continue
-          }
-
-          const status = await verifySymlink(target, source)
-
-          switch (status.status) {
-            case 'valid':
-              unchanged++
-              break
-            case 'missing':
-            case 'broken':
-            case 'wrong-target':
-              if (dryRun) {
-                logger.info(`[DRY RUN] Would fix: ${link.target} → ${config.aiDir}/${link.source}`)
-              } else {
-                // Remove existing broken/wrong symlink first
-                if (status.status !== 'missing') {
-                  await removeSymlink(target, { restore: false })
-                }
-                const result = await createSymlink(source, target, { force: true })
-                if (result.status === 'created' || result.status === 'backed-up-and-created') {
-                  logger.success(`Fixed: ${link.target} → ${config.aiDir}/${link.source}`)
-                }
-              }
-              fixed++
-              toolHasLinks = true
-              break
-            case 'not-symlink':
-              logger.warn(`${link.target} is a real file, not a symlink. Use \`dotai link --force\` to replace.`)
-              break
-          }
-
-          if (status.status === 'valid') {
-            toolHasLinks = true
-          }
-        }
-
-        if (!dryRun && toolHasLinks) {
+    if (!dryRun) {
+      for (const toolId of configuredToSync) {
+        if (toolHasLinks.get(toolId)) {
           markToolLinked(config, toolId)
         }
       }
+      await writeConfig(projectRoot, config)
+    }
 
-      if (!dryRun) {
-        await writeConfig(projectRoot, config)
-      }
-
+    if (argv.json) {
+      console.log(JSON.stringify({ fixed, removed, unchanged, blocked }, null, 2))
+    } else {
       logger.newline()
-      logger.dim(`${fixed} fixed  ${removed} removed  ${unchanged} unchanged`)
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err)
-      logger.error(`Sync failed: ${message}`)
+      logger.dim(`${fixed} fixed  ${removed} removed  ${unchanged} unchanged${blocked > 0 ? `  ${blocked} blocked` : ''}`)
+    }
+
+    if (blocked > 0) {
       process.exit(1)
     }
-  },
+  }),
 }

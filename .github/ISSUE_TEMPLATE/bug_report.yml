@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in dotai-cli
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Run `dotai init --yes`
+        2. Run `dotai status`
+        3. Observe error...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment (`dotai --version` & `dotai doctor --env`)
+      description: Paste the output of `dotai --version` and `dotai doctor --env`.
+    validations:
+      required: true

@@ -1,12 +1,13 @@
 import type { CommandModule } from 'yargs'
 import pc from 'picocolors'
 import { logger } from '../utils/logger'
-import { readConfig } from '../core/config'
-import { TOOL_REGISTRY } from '../core/registry'
+import { readConfig, findProjectRoot, getGlobalRoot } from '../core/config'
+import { getAllAvailableTools } from '../core/registry'
+import { applyGlobalFlags, type GlobalFlags } from '../utils/command'
 
-interface ListArgs {
+interface ListArgs extends GlobalFlags {
   all?: boolean
-  json?: boolean
+  details?: boolean
 }
 
 export const listCommand: CommandModule<{}, ListArgs> = {
@@ -16,22 +17,24 @@ export const listCommand: CommandModule<{}, ListArgs> = {
     yargs
       .option('all', {
         type: 'boolean',
-        description: 'Show all supported tools (including those not in project)',
+        description: 'Show all supported tools (including optional community tools)',
       })
-      .option('json', {
+      .option('details', {
         type: 'boolean',
-        description: 'Output as JSON',
+        description: 'Include full link, command, MCP, and gitignore metadata in --json output',
       }),
 
   handler: async (argv) => {
     try {
-      const projectRoot = process.cwd()
+      const startDir = applyGlobalFlags(argv)
+      const projectRoot = argv.global ? getGlobalRoot() : (await findProjectRoot(startDir)) || startDir
       const config = await readConfig(projectRoot)
-      const showAll = argv.all || !config
+      const showAll = Boolean(argv.all) || !config
 
+      const allTools = getAllAvailableTools(config?.customTools)
       const tools = showAll
-        ? TOOL_REGISTRY
-        : TOOL_REGISTRY.filter((t) => config!.tools.includes(t.id))
+        ? allTools
+        : allTools.filter((t) => config!.tools.includes(t.id))
 
       if (argv.json) {
         const data = tools.map((t) => ({
@@ -39,8 +42,18 @@ export const listCommand: CommandModule<{}, ListArgs> = {
           name: t.name,
           dirName: t.dirName,
           docsUrl: t.docsUrl,
+          optional: Boolean(t.optional),
           configured: config?.tools.includes(t.id) ?? false,
           linked: config?.links[t.id]?.linked ?? false,
+          ...(argv.details
+            ? {
+                links: t.links,
+                globalLinks: t.globalLinks || [],
+                commands: t.commands || null,
+                mcp: t.mcp || null,
+                gitignore: t.gitignore,
+              }
+            : {}),
         }))
         console.log(JSON.stringify(data, null, 2))
         return
@@ -49,10 +62,9 @@ export const listCommand: CommandModule<{}, ListArgs> = {
       logger.title('Supported AI coding tools:')
       logger.newline()
 
-      // Table header
-      const header = `  ${pc.bold('ID'.padEnd(12))}${pc.bold('Name'.padEnd(22))}${pc.bold('Config Dir'.padEnd(18))}${pc.bold('Docs')}`
-      console.log(header)
-      console.log(`  ${'─'.repeat(12)}${'─'.repeat(22)}${'─'.repeat(18)}${'─'.repeat(30)}`)
+      const header = `  ${pc.bold('ID'.padEnd(14))}${pc.bold('Name'.padEnd(20))}${pc.bold('Config Dir'.padEnd(14))}${pc.bold('Docs')}`
+      logger.plain(header.trimStart())
+      logger.plain(`${'─'.repeat(14)}${'─'.repeat(20)}${'─'.repeat(14)}${'─'.repeat(30)}`)
 
       for (const tool of tools) {
         const configured = config?.tools.includes(tool.id)
@@ -60,17 +72,14 @@ export const listCommand: CommandModule<{}, ListArgs> = {
 
         let status = ''
         if (config) {
-          if (linked) {
-            status = pc.green(' ✓')
-          } else if (configured) {
-            status = pc.yellow(' ○')
-          } else {
-            status = pc.gray(' ·')
-          }
+          if (linked) status = pc.green(' ✓')
+          else if (configured) status = pc.yellow(' ○')
+          else status = pc.gray(' ·')
         }
 
-        console.log(
-          `  ${tool.id.padEnd(12)}${tool.name.padEnd(22)}${tool.dirName.padEnd(18)}${pc.dim(tool.docsUrl)}${status}`
+        const tierTag = tool.optional ? pc.dim(' (optional)') : ''
+        logger.plain(
+          `${tool.id.padEnd(14)}${tool.name.padEnd(20)}${tool.dirName.padEnd(14)}${pc.dim(tool.docsUrl)}${tierTag}${status}`
         )
       }
 

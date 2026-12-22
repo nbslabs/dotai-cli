@@ -1,0 +1,5 @@
+# Keep LF on assets and templates across platforms
+* text=auto
+assets/ui-annotate/extension/** text eol=lf
+templates/** text eol=lf
+*.png binary

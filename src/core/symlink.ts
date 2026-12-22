@@ -1,66 +1,117 @@
-import { symlink, unlink, lstat, readlink, rename, rm } from 'fs/promises'
-import { join, relative, dirname, resolve } from 'path'
+import { symlink, unlink, lstat, readlink, rename, rm, link as fsLink, copyFile, cp, readFile, writeFile } from 'fs/promises'
+import { relative, dirname, resolve, basename, extname } from 'path'
 import { isWindows } from './platform'
-import { ensureDir, pathExists, isSymbolicLink as checkIsSymlink } from '../utils/fs'
+import { ensureDir, pathExists, isSymbolicLink as checkIsSymlink, isSameFile, sha256 } from '../utils/fs'
+
+export type LinkMode = 'auto' | 'symlink' | 'copy'
+export type LinkStrategyUsed = 'symlink' | 'junction' | 'hardlink' | 'copy'
+
+export const MANAGED_COPY_HEADER_RE = /^<!-- managed by dotai — edit [^\n]+ -->\r?\n/
 
 export interface SymlinkOptions {
   force?: boolean
   backup?: boolean
   dryRun?: boolean
+  mode?: LinkMode
+  relSourceLabel?: string
 }
 
 export interface RemoveOptions {
   restore?: boolean
   dryRun?: boolean
+  expectedSource?: string
+  mode?: LinkMode
 }
 
 export interface SymlinkResult {
   source: string
   target: string
-  status: 'created' | 'already-linked' | 'skipped' | 'backed-up-and-created' | 'error' | 'dry-run'
+  status: 'created' | 'already-linked' | 'skipped' | 'backed-up-and-created' | 'removed' | 'error' | 'dry-run'
+  strategy?: LinkStrategyUsed
   message?: string
 }
 
-export type SymlinkVerifyStatus = 'valid' | 'broken' | 'wrong-target' | 'not-symlink' | 'missing'
+export type SymlinkVerifyStatus = 'valid' | 'broken' | 'wrong-target' | 'not-symlink' | 'missing' | 'stale-copy'
 
 export interface SymlinkStatus {
   target: string
   expectedSource: string
   status: SymlinkVerifyStatus
+  strategy?: LinkStrategyUsed
   actualTarget?: string
   message?: string
 }
 
+function stripManagedHeader(content: string): string {
+  return content.replace(MANAGED_COPY_HEADER_RE, '')
+}
+
+export async function isManagedCopyFile(filePath: string): Promise<boolean> {
+  try {
+    const s = await lstat(filePath)
+    if (!s.isFile()) return false
+    const content = await readFile(filePath, 'utf-8')
+    return MANAGED_COPY_HEADER_RE.test(content)
+  } catch {
+    return false
+  }
+}
+
+async function writeManagedCopy(source: string, target: string, relSourceLabel?: string): Promise<void> {
+  const isDir = await detectIsDir(source)
+  if (isDir) {
+    await cp(source, target, { recursive: true, force: true })
+    return
+  }
+
+  if (extname(source).toLowerCase() === '.md') {
+    const label = relSourceLabel || computeRelativePath(source, target).replace(/\\/g, '/')
+    const raw = await readFile(source, 'utf-8')
+    const body = stripManagedHeader(raw)
+    await writeFile(target, `<!-- managed by dotai — edit ${label} -->\n${body}`, 'utf-8')
+  } else {
+    await copyFile(source, target)
+  }
+}
+
 /**
- * Create a symlink from target -> source, using relative paths for portability.
- * On Windows, uses junction for directories.
+ * Create a link from target -> source, using relative paths for portability.
+ * On Windows without Developer Mode, automatically falls back from file symlink
+ * to NTFS hardlink (same volume, zero drift) or managed copy when mode === 'auto'.
  */
 export async function createSymlink(
   source: string,
   target: string,
   opts: SymlinkOptions = {}
 ): Promise<SymlinkResult> {
-  const { force = false, backup = true, dryRun = false } = opts
+  const { force = false, backup = true, dryRun = false, mode = 'auto', relSourceLabel } = opts
 
   if (dryRun) {
     return { source, target, status: 'dry-run', message: `Would link ${target} → ${source}` }
   }
 
   try {
-    // Check if target already exists
     const targetLinkExists = await checkIsSymlink(target)
     const targetExists = await pathExists(target)
 
     if (targetLinkExists) {
-      // Target is already a symlink
       const currentTarget = await readlink(target)
       const expectedRelative = computeRelativePath(source, target)
+      const sameTarget =
+        currentTarget === expectedRelative ||
+        resolve(dirname(target), currentTarget) === resolve(source)
 
-      if (currentTarget === expectedRelative || resolve(dirname(target), currentTarget) === resolve(source)) {
-        return { source, target, status: 'already-linked', message: 'Already correctly linked' }
+      if (sameTarget && mode !== 'copy') {
+        const isDir = await detectIsDir(source)
+        return {
+          source,
+          target,
+          status: 'already-linked',
+          strategy: isWindows() && isDir ? 'junction' : 'symlink',
+          message: 'Already correctly linked',
+        }
       }
 
-      // Symlink points elsewhere
       if (!force) {
         return {
           source,
@@ -70,10 +121,41 @@ export async function createSymlink(
         }
       }
 
-      // Force: remove and recreate
       await unlink(target)
     } else if (targetExists) {
-      // Target is a real file/directory
+      if (mode !== 'copy' && (await isSameFile(source, target))) {
+        return {
+          source,
+          target,
+          status: 'already-linked',
+          strategy: 'hardlink',
+          message: 'Already linked (hardlink)',
+        }
+      }
+
+      const managedCopy = await isManagedCopyFile(target)
+      if ((mode === 'copy' || managedCopy) && (await filesIdentical(source, target))) {
+        return {
+          source,
+          target,
+          status: 'already-linked',
+          strategy: 'copy',
+          message: 'Already synced (copy)',
+        }
+      }
+
+      // Managed copy that became stale can be refreshed cleanly in copy mode even without --force
+      if (managedCopy && mode === 'copy') {
+        await writeManagedCopy(source, target, relSourceLabel)
+        return {
+          source,
+          target,
+          status: 'created',
+          strategy: 'copy',
+          message: 'Updated managed copy',
+        }
+      }
+
       if (!force) {
         return {
           source,
@@ -83,21 +165,20 @@ export async function createSymlink(
         }
       }
 
-      // Back up and replace
       if (backup) {
         const backupPath = `${target}.dotai.bak`
         await rename(target, backupPath)
-        await createSymlinkFs(source, target)
+        const strategy = await createLinkFs(source, target, mode, relSourceLabel)
         return {
           source,
           target,
           status: 'backed-up-and-created',
+          strategy,
           message: `Backed up to ${backupPath} and linked`,
         }
       } else {
-        // Remove without backup
-        const stat = await lstat(target)
-        if (stat.isDirectory()) {
+        const s = await lstat(target)
+        if (s.isDirectory()) {
           await rm(target, { recursive: true, force: true })
         } else {
           await unlink(target)
@@ -105,11 +186,10 @@ export async function createSymlink(
       }
     }
 
-    // Create symlink
     await ensureDir(dirname(target))
-    await createSymlinkFs(source, target)
+    const strategy = await createLinkFs(source, target, mode, relSourceLabel)
 
-    return { source, target, status: 'created', message: 'Linked successfully' }
+    return { source, target, status: 'created', strategy, message: 'Linked successfully' }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err)
     return { source, target, status: 'error', message }
@@ -117,40 +197,60 @@ export async function createSymlink(
 }
 
 /**
- * Remove a symlink, optionally restoring backup.
+ * Remove a symlink (or hardlink/managed copy), optionally restoring backup.
  */
 export async function removeSymlink(
   target: string,
   opts: RemoveOptions = {}
 ): Promise<SymlinkResult> {
-  const { restore = true, dryRun = false } = opts
+  const { restore = true, dryRun = false, expectedSource, mode = 'auto' } = opts
 
   if (dryRun) {
-    return { source: '', target, status: 'dry-run', message: `Would unlink ${target}` }
+    return { source: expectedSource || '', target, status: 'dry-run', message: `Would unlink ${target}` }
   }
 
   try {
     const isLink = await checkIsSymlink(target)
-    if (!isLink) {
+    const isHardlink = !isLink && expectedSource ? await isSameFile(target, expectedSource) : false
+    const hasManagedHeader = !isLink && !isHardlink ? await isManagedCopyFile(target) : false
+    const isManagedCopy =
+      hasManagedHeader ||
+      (!isLink &&
+        !isHardlink &&
+        mode === 'copy' &&
+        expectedSource &&
+        (await pathExists(target)) &&
+        (await filesIdentical(expectedSource, target)))
+
+    if (!isLink && !isHardlink && !isManagedCopy) {
       return {
         source: '',
         target,
         status: 'skipped',
-        message: 'Not a symlink, skipping',
+        message: 'Not a dotai-managed link, skipping',
       }
     }
 
-    const linkTarget = await readlink(target)
-    await unlink(target)
+    let linkTarget = expectedSource || ''
+    if (isLink) {
+      linkTarget = await readlink(target)
+      await unlink(target)
+    } else {
+      const s = await lstat(target)
+      if (s.isDirectory()) {
+        await rm(target, { recursive: true, force: true })
+      } else {
+        await unlink(target)
+      }
+    }
 
-    // Restore backup if it exists
     const backupPath = `${target}.dotai.bak`
     if (restore && (await pathExists(backupPath))) {
       await rename(backupPath, target)
       return {
         source: linkTarget,
         target,
-        status: 'created',
+        status: 'removed',
         message: 'Unlinked and restored backup',
       }
     }
@@ -158,7 +258,7 @@ export async function removeSymlink(
     return {
       source: linkTarget,
       target,
-      status: 'created',
+      status: 'removed',
       message: 'Unlinked successfully',
     }
   } catch (err: unknown) {
@@ -168,11 +268,12 @@ export async function removeSymlink(
 }
 
 /**
- * Verify a symlink points to the expected source.
+ * Verify a link points to the expected source (supports symlinks, junctions, hardlinks, managed copies).
  */
 export async function verifySymlink(
   target: string,
-  expectedSource: string
+  expectedSource: string,
+  opts: { mode?: LinkMode } = {}
 ): Promise<SymlinkStatus> {
   const exists = await pathExists(target)
   const isLink = await checkIsSymlink(target)
@@ -182,18 +283,38 @@ export async function verifySymlink(
   }
 
   if (!isLink) {
-    return { target, expectedSource, status: 'not-symlink', message: 'Path exists but is not a symlink' }
+    if (await isSameFile(target, expectedSource)) {
+      return { target, expectedSource, status: 'valid', strategy: 'hardlink' }
+    }
+
+    const managedCopy = await isManagedCopyFile(target)
+    if (opts.mode === 'copy' || managedCopy) {
+      const isDir = await detectIsDir(expectedSource)
+      if (isDir) {
+        return { target, expectedSource, status: 'valid', strategy: 'copy' }
+      }
+      if (await filesIdentical(expectedSource, target)) {
+        return { target, expectedSource, status: 'valid', strategy: 'copy' }
+      }
+      return {
+        target,
+        expectedSource,
+        status: 'stale-copy',
+        strategy: 'copy',
+        message: 'Copied file is out of sync with source',
+      }
+    }
+
+    return { target, expectedSource, status: 'not-symlink', message: 'Path exists but is not a link' }
   }
 
   const actualTarget = await readlink(target)
   const expectedRelative = computeRelativePath(expectedSource, target)
 
-  // Check if it resolves to the same path
   const resolvedActual = resolve(dirname(target), actualTarget)
   const resolvedExpected = resolve(expectedSource)
 
   if (resolvedActual === resolvedExpected || actualTarget === expectedRelative) {
-    // Check if the source actually exists (broken symlink detection)
     const sourceExists = await pathExists(resolvedActual)
     if (!sourceExists) {
       return {
@@ -204,7 +325,14 @@ export async function verifySymlink(
         message: 'Symlink target does not exist',
       }
     }
-    return { target, expectedSource, status: 'valid', actualTarget }
+    const isDir = await detectIsDir(resolvedExpected)
+    return {
+      target,
+      expectedSource,
+      status: 'valid',
+      strategy: isWindows() && isDir ? 'junction' : 'symlink',
+      actualTarget,
+    }
   }
 
   return {
@@ -228,34 +356,83 @@ export async function getSymlinkTarget(path: string): Promise<string | null> {
   }
 }
 
-/**
- * Compute the relative path from target to source for portable symlinks.
- */
 function computeRelativePath(source: string, target: string): string {
   const targetDir = dirname(target)
   return relative(targetDir, source)
 }
 
-/**
- * Low-level symlink creation with platform awareness.
- */
-async function createSymlinkFs(source: string, target: string): Promise<void> {
-  const relPath = computeRelativePath(source, target)
-
-  // Determine if source is a directory
-  let isDir = false
+async function detectIsDir(source: string): Promise<boolean> {
   try {
-    const stat = await lstat(source)
-    isDir = stat.isDirectory()
+    const s = await lstat(source)
+    return s.isDirectory()
   } catch {
-    // Source might not exist yet, infer from filename (last segment)
-    const basename = source.split('/').pop() || source
-    isDir = !basename.includes('.')
+    const name = basename(source)
+    return !name.includes('.')
+  }
+}
+
+async function filesIdentical(a: string, b: string): Promise<boolean> {
+  try {
+    const [sa, sb] = await Promise.all([lstat(a), lstat(b)])
+    if (!sa.isFile() || !sb.isFile()) return false
+    const [ca, cb] = await Promise.all([readFile(a, 'utf-8'), readFile(b, 'utf-8')])
+    return sha256(stripManagedHeader(ca)) === sha256(stripManagedHeader(cb))
+  } catch {
+    return false
+  }
+}
+
+function isPermissionError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code
+  return code === 'EPERM' || code === 'EACCES'
+}
+
+async function createLinkFs(
+  source: string,
+  target: string,
+  mode: LinkMode,
+  relSourceLabel?: string
+): Promise<LinkStrategyUsed> {
+  const isDir = await detectIsDir(source)
+
+  if (mode === 'copy') {
+    await writeManagedCopy(source, target, relSourceLabel)
+    return 'copy'
   }
 
-  if (isWindows() && isDir) {
-    await symlink(resolve(source), target, 'junction')
-  } else {
+  const relPath = computeRelativePath(source, target)
+
+  if (isDir) {
+    try {
+      if (isWindows()) {
+        await symlink(resolve(source), target, 'junction')
+        return 'junction'
+      } else {
+        await symlink(relPath, target)
+        return 'symlink'
+      }
+    } catch (err) {
+      if (mode === 'auto' && isPermissionError(err)) {
+        await cp(source, target, { recursive: true, force: true })
+        return 'copy'
+      }
+      throw err
+    }
+  }
+
+  try {
     await symlink(relPath, target)
+    return 'symlink'
+  } catch (err) {
+    if (mode !== 'auto' || !isPermissionError(err)) {
+      throw err
+    }
+    try {
+      await fsLink(resolve(source), target)
+      return 'hardlink'
+    } catch {
+      await writeManagedCopy(source, target, relSourceLabel)
+      return 'copy'
+    }
   }
 }

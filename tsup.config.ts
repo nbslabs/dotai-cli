@@ -4,7 +4,7 @@ import pkg from './package.json'
 export default defineConfig({
   entry: ['src/index.ts'],
   format: ['cjs'],
-  target: 'node18',
+  target: 'node22',
   clean: true,
   minify: false,
   splitting: false,

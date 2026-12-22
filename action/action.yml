@@ -1,0 +1,31 @@
+name: 'dotai check'
+description: 'Verify AI tool links, compiled formats, JSON validity, secret hygiene, and context token budget with dotai'
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+
+inputs:
+  budget:
+    description: 'Maximum always-loaded context token budget (0 to disable)'
+    required: false
+    default: '4000'
+  node-version:
+    description: 'Node.js version to install'
+    required: false
+    default: '22'
+  working-directory:
+    description: 'Working directory containing .dotai.json'
+    required: false
+    default: '.'
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run dotai check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: npx -y @nbslabs/dotai check --budget "${{ inputs.budget }}"

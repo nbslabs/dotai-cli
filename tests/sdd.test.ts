@@ -1,11 +1,27 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdtemp, rm, readFile, readdir, writeFile, mkdir } from 'fs/promises'
+import { mkdtemp, rm, readFile, writeFile, mkdir } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { scaffoldSdd, createFeature, validateFeatureName, listFeatures, detectFeaturePhase, SDD_SKILLS } from '../src/core/sdd-scaffold'
-import { pathExists, writeTextFile, ensureDir } from '../src/utils/fs'
+import {
+  scaffoldSdd,
+  createFeature,
+  validateFeatureName,
+  listFeatures,
+  detectFeaturePhase,
+  parseEvaluationVerdict,
+  archiveFeature,
+  migrateV1Feature,
+  SDD_SKILLS,
+} from '../src/core/sdd-scaffold'
+import {
+  readFeatureState,
+  writeFeatureState,
+  recordGateApproval,
+  validateSddFeature,
+} from '../src/core/sdd-state'
+import { pathExists } from '../src/utils/fs'
 
-describe('sdd', () => {
+describe('sdd v2', () => {
   let tmpDir: string
   let aiDir: string
   let aiPath: string
@@ -14,7 +30,6 @@ describe('sdd', () => {
     tmpDir = await mkdtemp(join(tmpdir(), 'dotai-test-sdd-'))
     aiDir = '.ai'
     aiPath = join(tmpDir, aiDir)
-    // Simulate dotai init — create .ai/ with AI.md
     await mkdir(aiPath, { recursive: true })
     await mkdir(join(aiPath, 'commands'), { recursive: true })
     await mkdir(join(aiPath, 'commands-gemini'), { recursive: true })
@@ -29,52 +44,48 @@ describe('sdd', () => {
   })
 
   describe('scaffoldSdd', () => {
-    it('creates all 8 skill files', async () => {
-      await scaffoldSdd(tmpDir, aiDir, {})
+    it('creates 5 focused v2 skill files and 1 /sdd router command per enabled tool', async () => {
+      await scaffoldSdd(tmpDir, aiDir, { tools: ['claude', 'gemini'] })
 
+      expect(SDD_SKILLS).toHaveLength(5)
       for (const skill of SDD_SKILLS) {
         const skillPath = join(aiPath, 'skills', skill.dirName, 'SKILL.md')
         expect(await pathExists(skillPath)).toBe(true)
       }
+
+      // Single /sdd router for enabled tools only
+      expect(await pathExists(join(aiPath, 'commands', 'sdd.md'))).toBe(true)
+      expect(await pathExists(join(aiPath, 'commands-gemini', 'sdd.toml'))).toBe(true)
+      expect(await pathExists(join(aiPath, 'prompts', 'sdd.prompt.md'))).toBe(false)
+      expect(await pathExists(join(aiPath, 'workflows', 'sdd.md'))).toBe(false)
     })
 
-    it('creates SDD directory structure', async () => {
-      await scaffoldSdd(tmpDir, aiDir, {})
-
-      expect(await pathExists(join(aiPath, 'sdd', 'README.md'))).toBe(true)
-      expect(await pathExists(join(aiPath, 'sdd', '_template-feature', 'idea.md'))).toBe(true)
-      expect(await pathExists(join(aiPath, 'sdd', '_template-feature', 'requirements.md'))).toBe(true)
-      expect(await pathExists(join(aiPath, 'sdd', '_template-feature', 'tasks', '.gitkeep'))).toBe(true)
-      expect(await pathExists(join(aiPath, 'sdd', '_template-feature', 'plans', '.gitkeep'))).toBe(true)
-      expect(await pathExists(join(aiPath, 'sdd', '_template-feature', 'evaluation', '.gitkeep'))).toBe(true)
-    })
-
-    it('creates cross-tool command files', async () => {
-      const result = await scaffoldSdd(tmpDir, aiDir, {})
-
-      // Claude commands
+    it('generates optional thin legacy aliases when legacyAliases is true', async () => {
+      await scaffoldSdd(tmpDir, aiDir, { tools: ['claude'], legacyAliases: true })
+      expect(await pathExists(join(aiPath, 'commands', 'sdd.md'))).toBe(true)
       expect(await pathExists(join(aiPath, 'commands', 'sdd-specify.md'))).toBe(true)
       expect(await pathExists(join(aiPath, 'commands', 'sdd-implement.md'))).toBe(true)
-
-      // Gemini commands
-      expect(await pathExists(join(aiPath, 'commands-gemini', 'sdd-specify.toml'))).toBe(true)
-
-      // Copilot prompts
-      expect(await pathExists(join(aiPath, 'prompts', 'sdd-specify.prompt.md'))).toBe(true)
-
-      // Antigravity workflows
-      expect(await pathExists(join(aiPath, 'workflows', 'sdd-specify.md'))).toBe(true)
     })
 
-    it('appends SDD block to AI.md', async () => {
-      await scaffoldSdd(tmpDir, aiDir, {})
-
-      const content = await readFile(join(aiPath, 'AI.md'), 'utf-8')
-      expect(content).toContain('## SDD Toolkit')
-      expect(content).toContain('Read `.ai/sdd/README.md`')
+    it('respects dryRun without writing files', async () => {
+      const result = await scaffoldSdd(tmpDir, aiDir, { dryRun: true })
+      expect(result.createdFiles.length).toBeGreaterThan(8)
+      expect(await pathExists(join(aiPath, 'sdd'))).toBe(false)
     })
 
-    it('does not duplicate SDD block in AI.md on second run', async () => {
+    it('restores only missing skills when onlySkills is true', async () => {
+      await scaffoldSdd(tmpDir, aiDir, { tools: ['claude'] })
+      const edited = join(aiPath, 'skills', 'sdd-review-skill', 'SKILL.md')
+      const deleted = join(aiPath, 'skills', 'sdd-build-skill', 'SKILL.md')
+      await writeFile(edited, '# Custom review skill')
+      await rm(deleted)
+
+      await scaffoldSdd(tmpDir, aiDir, { onlySkills: true, force: false })
+      expect(await readFile(edited, 'utf-8')).toBe('# Custom review skill')
+      expect(await pathExists(deleted)).toBe(true)
+    })
+
+    it('appends SDD block to AI.md without duplicating', async () => {
       await scaffoldSdd(tmpDir, aiDir, {})
       await scaffoldSdd(tmpDir, aiDir, { force: true })
 
@@ -82,214 +93,184 @@ describe('sdd', () => {
       const matches = content.match(/## SDD Toolkit/g)
       expect(matches?.length).toBe(1)
     })
+  })
 
-    it('does not overwrite existing files without --force', async () => {
+  describe('createFeature, tracks, state.json & approvals', () => {
+    it('creates v2 feature with state.json and respects track option', async () => {
       await scaffoldSdd(tmpDir, aiDir, {})
+      const sddPath = join(aiPath, 'sdd')
+      await createFeature(sddPath, 'quick-fix', aiDir, { track: 'quick' })
 
-      // Modify a skill file
-      const skillPath = join(aiPath, 'skills', 'evaluation-skill', 'SKILL.md')
-      await writeFile(skillPath, '# Modified content')
-
-      // Run again without force
-      await scaffoldSdd(tmpDir, aiDir, {})
-
-      const content = await readFile(skillPath, 'utf-8')
-      expect(content).toBe('# Modified content')
+      const state = await readFeatureState(join(sddPath, 'quick-fix'))
+      expect(state).not.toBeNull()
+      expect(state!.version).toBe(2)
+      expect(state!.track).toBe('quick')
+      expect(state!.phase).toBe('specify')
+      expect(state!.approvals.spec.approved).toBe(false)
     })
 
-    it('overwrites files with --force', async () => {
+    it('enforces spec/plan/review gates and advances phases on approval', async () => {
       await scaffoldSdd(tmpDir, aiDir, {})
+      const sddPath = join(aiPath, 'sdd')
+      await createFeature(sddPath, 'user-auth', aiDir, { track: 'standard' })
+      const fp = join(sddPath, 'user-auth')
 
-      // Modify a skill file
-      const skillPath = join(aiPath, 'skills', 'evaluation-skill', 'SKILL.md')
-      await writeFile(skillPath, '# Modified content')
+      // Write real spec.md with REQ-001 -> awaits spec gate
+      await writeFile(join(fp, 'spec.md'), '# Spec\n\n- REQ-001: Users can log in\n')
+      let info = await detectFeaturePhase(fp)
+      expect(info.awaitingGate).toBe('spec')
+      expect(info.phaseId).toBe('specify')
 
-      // Run again with force
-      await scaffoldSdd(tmpDir, aiDir, { force: true })
+      // Approve spec -> advances to plan
+      const state = (await readFeatureState(fp))!
+      recordGateApproval(state, 'spec', 'alice')
+      await writeFeatureState(fp, state)
 
-      const content = await readFile(skillPath, 'utf-8')
-      expect(content).toContain('# Skill: Evaluation')
+      info = await detectFeaturePhase(fp)
+      expect(info.awaitingGate).toBeUndefined()
+      expect(info.phaseId).toBe('plan')
+
+      // Write design + task -> awaits plan gate
+      await writeFile(join(fp, 'design.md'), '# Design\n')
+      await writeFile(
+        join(fp, 'tasks', '01_login.md'),
+        '---\nid: T01\ncovers: [REQ-001]\ndepends_on: []\nstatus: pending\n---\n\n## Acceptance Criteria\n- Works\n\n## Tests\n- auth.test.ts\n'
+      )
+      info = await detectFeaturePhase(fp)
+      expect(info.awaitingGate).toBe('plan')
+
+      // Approve plan -> advances to build
+      recordGateApproval(state, 'plan', 'alice')
+      await writeFeatureState(fp, state)
+      info = await detectFeaturePhase(fp)
+      expect(info.phaseId).toBe('build')
+
+      // Mark task passing -> advances to review
+      await writeFile(
+        join(fp, 'tasks', '01_login.md'),
+        '---\nid: T01\ncovers: [REQ-001]\ndepends_on: []\nstatus: done\nverdict: pass\ncommit: abc1234\n---\n\n## Acceptance Criteria\n- Works\n\n## Tests\n- auth.test.ts\n'
+      )
+      info = await detectFeaturePhase(fp)
+      expect(info.allPassed).toBe(true)
+      expect(info.phaseId).toBe('review')
+
+      // Write code-review.md -> awaits review gate -> approve -> close -> .synced -> closed
+      await writeFile(join(fp, 'code-review.md'), '# Review\n')
+      info = await detectFeaturePhase(fp)
+      expect(info.awaitingGate).toBe('review')
+
+      recordGateApproval(state, 'review', 'alice')
+      await writeFeatureState(fp, state)
+      info = await detectFeaturePhase(fp)
+      expect(info.phaseId).toBe('close')
+
+      await writeFile(join(fp, '.synced'), new Date().toISOString())
+      info = await detectFeaturePhase(fp)
+      expect(info.phaseId).toBe('closed')
+      expect(info.hasSynced).toBe(true)
     })
 
-    it('returns created and skipped file counts', async () => {
-      const result = await scaffoldSdd(tmpDir, aiDir, {})
+    it('archives features and lists active vs archived separately', async () => {
+      await scaffoldSdd(tmpDir, aiDir, {})
+      const sddPath = join(aiPath, 'sdd')
+      await createFeature(sddPath, 'feat-a', aiDir)
+      await createFeature(sddPath, 'feat-b', aiDir)
 
-      // 8 skills + README + 2 template files + 3 gitkeeps + 28 commands + 1 AI.md append
-      expect(result.createdFiles.length).toBeGreaterThan(30)
-      expect(result.skippedFiles.length).toBe(0)
-
-      // Second run should skip everything
-      const result2 = await scaffoldSdd(tmpDir, aiDir, {})
-      expect(result2.createdFiles.length).toBe(0)
-      expect(result2.skippedFiles.length).toBeGreaterThan(30)
+      await archiveFeature(sddPath, 'feat-a')
+      expect(await listFeatures(sddPath)).toEqual(['feat-b'])
+      expect(await listFeatures(sddPath, { archived: true })).toEqual(['feat-a'])
     })
   })
 
-  describe('createFeature', () => {
-    it('creates feature directory from template', async () => {
+  describe('validateSddFeature', () => {
+    it('passes when all REQs are covered, tasks have criteria+tests, and DAG is acyclic', async () => {
       await scaffoldSdd(tmpDir, aiDir, {})
-
       const sddPath = join(aiPath, 'sdd')
-      await createFeature(sddPath, 'my-feature', aiDir)
+      await createFeature(sddPath, 'payments', aiDir)
+      const fp = join(sddPath, 'payments')
 
-      expect(await pathExists(join(sddPath, 'my-feature', 'idea.md'))).toBe(true)
-      expect(await pathExists(join(sddPath, 'my-feature', 'requirements.md'))).toBe(true)
-      expect(await pathExists(join(sddPath, 'my-feature', 'tasks', '.gitkeep'))).toBe(true)
-      expect(await pathExists(join(sddPath, 'my-feature', 'plans', '.gitkeep'))).toBe(true)
-      expect(await pathExists(join(sddPath, 'my-feature', 'evaluation', '.gitkeep'))).toBe(true)
+      await writeFile(join(fp, 'spec.md'), '# Spec\n- REQ-001: Charge card\n- REQ-002: Refund\n')
+      await writeFile(
+        join(fp, 'tasks', '01_charge.md'),
+        '---\nid: T01\ncovers: [REQ-001]\ndepends_on: []\n---\n## Acceptance Criteria\n- Charges\n## Tests\n- charge.test.ts\n'
+      )
+      await writeFile(
+        join(fp, 'tasks', '02_refund.md'),
+        '---\nid: T02\ncovers: [REQ-002]\ndepends_on: [T01]\n---\n## Acceptance Criteria\n- Refunds\n## Tests\n- refund.test.ts\n'
+      )
+
+      const res = await validateSddFeature(fp, 'payments')
+      expect(res.valid).toBe(true)
+      expect(res.issues).toHaveLength(0)
     })
 
-    it('copies template content into new feature', async () => {
+    it('detects uncovered requirements, missing tests, and circular dependencies', async () => {
       await scaffoldSdd(tmpDir, aiDir, {})
-
       const sddPath = join(aiPath, 'sdd')
-      await createFeature(sddPath, 'test-feature', aiDir)
+      await createFeature(sddPath, 'broken', aiDir)
+      const fp = join(sddPath, 'broken')
 
-      const content = await readFile(join(sddPath, 'test-feature', 'idea.md'), 'utf-8')
-      expect(content).toContain('## What I want to build')
+      await writeFile(join(fp, 'spec.md'), '# Spec\n- REQ-001: A\n- REQ-002: B\n')
+      await writeFile(
+        join(fp, 'tasks', '01_a.md'),
+        '---\nid: T01\ncovers: [REQ-001]\ndepends_on: [T02]\n---\n## Acceptance Criteria\n- ok\n'
+      )
+      await writeFile(
+        join(fp, 'tasks', '02_b.md'),
+        '---\nid: T02\ncovers: []\ndepends_on: [T01]\n---\n## Acceptance Criteria\n- ok\n## Tests\n- b.test.ts\n'
+      )
+
+      const res = await validateSddFeature(fp, 'broken')
+      expect(res.valid).toBe(false)
+      const codes = res.issues.map((i) => i.code)
+      expect(codes).toContain('uncovered-requirement')
+      expect(codes).toContain('missing-tests')
+      expect(codes).toContain('dependency-cycle')
     })
   })
 
-  describe('validateFeatureName', () => {
-    it('accepts valid kebab-case names', () => {
+  describe('migrateV1Feature', () => {
+    it('merges legacy 8-phase artifacts into single-file v2 task + spec.md + state.json', async () => {
+      const fp = join(aiPath, 'sdd', 'legacy-feat')
+      await mkdir(join(fp, 'tasks'), { recursive: true })
+      await mkdir(join(fp, 'plans'), { recursive: true })
+      await mkdir(join(fp, 'evaluation'), { recursive: true })
+      await writeFile(join(fp, 'idea.md'), '# Idea')
+      await writeFile(join(fp, 'requirements.md'), '# Requirements\n\n## Functional Requirements\n1. REQ-001: Do X\n')
+      await writeFile(join(fp, 'tasks', '01_setup.task.md'), '# Task 1\nDo setup')
+      await writeFile(join(fp, 'plans', '01_setup.plan.md'), 'Step 1: create file')
+      await writeFile(join(fp, 'evaluation', '01_setup.evaluation.md'), '- File exists')
+      await writeFile(join(fp, 'evaluation', '01_setup.result.md'), '---\nverdict: pass\n---\nPASS')
+
+      const res = await migrateV1Feature(fp, 'legacy-feat')
+      expect(res.migratedTasks).toBe(1)
+      expect(res.createdSpec).toBe(true)
+      expect(res.createdState).toBe(true)
+
+      expect(await pathExists(join(fp, 'spec.md'))).toBe(true)
+      expect(await pathExists(join(fp, 'state.json'))).toBe(true)
+      expect(await pathExists(join(fp, 'tasks', '01_setup.md'))).toBe(true)
+      expect(await pathExists(join(fp, '_legacy', 'plans'))).toBe(true)
+
+      const merged = await readFile(join(fp, 'tasks', '01_setup.md'), 'utf-8')
+      expect(merged).toContain('verdict: pass')
+      expect(merged).toContain('Step 1: create file')
+      expect(merged).toContain('## Acceptance Criteria')
+    })
+  })
+
+  describe('validateFeatureName & parseEvaluationVerdict', () => {
+    it('validates kebab-case feature names', () => {
       expect(validateFeatureName('my-feature')).toBeNull()
-      expect(validateFeatureName('auth')).toBeNull()
-      expect(validateFeatureName('user-login-flow')).toBeNull()
-      expect(validateFeatureName('v2-api')).toBeNull()
-    })
-
-    it('rejects empty names', () => {
       expect(validateFeatureName('')).not.toBeNull()
-    })
-
-    it('rejects names starting with underscore', () => {
-      expect(validateFeatureName('_private')).not.toBeNull()
-    })
-
-    it('rejects uppercase names', () => {
+      expect(validateFeatureName('_archive')).not.toBeNull()
       expect(validateFeatureName('MyFeature')).not.toBeNull()
     })
 
-    it('rejects names with spaces', () => {
-      expect(validateFeatureName('my feature')).not.toBeNull()
-    })
-
-    it('rejects names with underscores', () => {
-      expect(validateFeatureName('my_feature')).not.toBeNull()
-    })
-  })
-
-  describe('listFeatures', () => {
-    it('returns empty array when no features exist', async () => {
-      await scaffoldSdd(tmpDir, aiDir, {})
-      const sddPath = join(aiPath, 'sdd')
-      const features = await listFeatures(sddPath)
-      expect(features).toEqual([])
-    })
-
-    it('lists feature directories excluding _template-feature', async () => {
-      await scaffoldSdd(tmpDir, aiDir, {})
-      const sddPath = join(aiPath, 'sdd')
-
-      await createFeature(sddPath, 'feature-a', aiDir)
-      await createFeature(sddPath, 'feature-b', aiDir)
-
-      const features = await listFeatures(sddPath)
-      expect(features).toEqual(['feature-a', 'feature-b'])
-      expect(features).not.toContain('_template-feature')
-    })
-  })
-
-  describe('detectFeaturePhase', () => {
-    it('detects Phase 1 when only idea.md exists', async () => {
-      const featurePath = join(tmpDir, 'test-feature')
-      await mkdir(featurePath, { recursive: true })
-      await writeFile(join(featurePath, 'idea.md'), '# My idea')
-
-      const info = await detectFeaturePhase(featurePath)
-      expect(info.phase).toBe(1)
-      expect(info.phaseName).toBe('Initiate')
-    })
-
-    it('detects Phase 3 when tasks exist', async () => {
-      const featurePath = join(tmpDir, 'test-feature')
-      await mkdir(join(featurePath, 'tasks'), { recursive: true })
-      await writeFile(join(featurePath, 'idea.md'), '# My idea')
-      await writeFile(join(featurePath, 'requirements.md'), '# Requirements\n\n## Functional Requirements\n1. Do X')
-      await writeFile(join(featurePath, 'tasks', '01_setup.task.md'), '# Task 1')
-
-      const info = await detectFeaturePhase(featurePath)
-      expect(info.phase).toBe(3)
-      expect(info.taskCount).toBe(1)
-    })
-
-    it('detects Phase 7 when code-review.md exists', async () => {
-      const featurePath = join(tmpDir, 'test-feature')
-      await mkdir(join(featurePath, 'tasks'), { recursive: true })
-      await mkdir(join(featurePath, 'plans'), { recursive: true })
-      await mkdir(join(featurePath, 'evaluation'), { recursive: true })
-      await writeFile(join(featurePath, 'idea.md'), '# My idea')
-      await writeFile(join(featurePath, 'requirements.md'), '# Requirements\n\n## Functional Requirements\n1. Do X')
-      await writeFile(join(featurePath, 'tasks', '01_setup.task.md'), '# Task 1')
-      await writeFile(join(featurePath, 'plans', '01_setup.plan.md'), '# Plan 1')
-      await writeFile(join(featurePath, 'evaluation', '01_setup.evaluation.md'), '# Eval 1')
-      await writeFile(join(featurePath, 'evaluation', '01_setup.result.md'), '# Result: PASS')
-      await writeFile(join(featurePath, 'code-review.md'), '# Review')
-
-      const info = await detectFeaturePhase(featurePath)
-      expect(info.phase).toBe(7)
-      expect(info.hasCodeReview).toBe(true)
-    })
-
-    it('detects Phase 5 (in-progress) when only some tasks have results', async () => {
-      const featurePath = join(tmpDir, 'test-feature')
-      await mkdir(join(featurePath, 'tasks'), { recursive: true })
-      await mkdir(join(featurePath, 'plans'), { recursive: true })
-      await mkdir(join(featurePath, 'evaluation'), { recursive: true })
-      await writeFile(join(featurePath, 'idea.md'), '# My idea')
-      await writeFile(join(featurePath, 'requirements.md'), '# Requirements\n\n## Functional Requirements\n1. Do X')
-
-      // 3 tasks, 3 plans, 3 evaluation criteria
-      for (let i = 1; i <= 3; i++) {
-        await writeFile(join(featurePath, 'tasks', `0${i}_task.task.md`), `# Task ${i}`)
-        await writeFile(join(featurePath, 'plans', `0${i}_task.plan.md`), `# Plan ${i}`)
-        await writeFile(join(featurePath, 'evaluation', `0${i}_task.evaluation.md`), `# Eval ${i}`)
-      }
-
-      // Only 1 out of 3 has a result
-      await writeFile(join(featurePath, 'evaluation', '01_task.result.md'), '# Evaluation Result\n\n## Overall Verdict: PASS')
-
-      const info = await detectFeaturePhase(featurePath)
-      expect(info.phase).toBe(5) // Phase 5 (in-progress), NOT 6
-      expect(info.phaseName).toBe('Implement')
-      expect(info.taskCount).toBe(3)
-      expect(info.resultCount).toBe(1)
-      expect(info.passCount).toBe(1)
-      expect(info.allPassed).toBe(false)
-    })
-
-    it('detects Phase 6 only when ALL tasks have passing results', async () => {
-      const featurePath = join(tmpDir, 'test-feature')
-      await mkdir(join(featurePath, 'tasks'), { recursive: true })
-      await mkdir(join(featurePath, 'plans'), { recursive: true })
-      await mkdir(join(featurePath, 'evaluation'), { recursive: true })
-      await writeFile(join(featurePath, 'idea.md'), '# My idea')
-      await writeFile(join(featurePath, 'requirements.md'), '# Requirements\n\n## Functional Requirements\n1. Do X')
-
-      // 2 tasks, all with plans, evaluations, and PASS results
-      for (let i = 1; i <= 2; i++) {
-        await writeFile(join(featurePath, 'tasks', `0${i}_task.task.md`), `# Task ${i}`)
-        await writeFile(join(featurePath, 'plans', `0${i}_task.plan.md`), `# Plan ${i}`)
-        await writeFile(join(featurePath, 'evaluation', `0${i}_task.evaluation.md`), `# Eval ${i}`)
-        await writeFile(join(featurePath, 'evaluation', `0${i}_task.result.md`), `# Result\n\n## Overall Verdict: PASS`)
-      }
-
-      const info = await detectFeaturePhase(featurePath)
-      expect(info.phase).toBe(6)
-      expect(info.phaseName).toBe('Evaluate')
-      expect(info.allPassed).toBe(true)
-      expect(info.passCount).toBe(2)
-      expect(info.resultCount).toBe(2)
+    it('prefers YAML frontmatter verdict over body text', () => {
+      expect(parseEvaluationVerdict('---\nverdict: fail\n---\n# Did not pass\n')).toBe('fail')
+      expect(parseEvaluationVerdict('---\nverdict: pass\n---\nAll checks green.')).toBe('pass')
+      expect(parseEvaluationVerdict('# Result\n\n## Overall Verdict: PASS')).toBe('pass')
     })
   })
 })

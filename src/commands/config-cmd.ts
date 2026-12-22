@@ -1,8 +1,13 @@
 import type { CommandModule } from 'yargs'
+import { join } from 'path'
+import { rename } from 'fs/promises'
 import { logger } from '../utils/logger'
-import { readConfig, writeConfig, findProjectRoot } from '../core/config'
+import { writeConfig } from '../core/config'
+import { planLinks, applyLinkPlan, applyUnlinkPlan } from '../core/link-planner'
+import { pathExists } from '../utils/fs'
+import { withProject, type GlobalFlags } from '../utils/command'
 
-interface ConfigArgs {}
+interface ConfigArgs extends GlobalFlags {}
 
 export const configCommand: CommandModule<{}, ConfigArgs> = {
   command: 'config <subcommand>',
@@ -12,85 +17,117 @@ export const configCommand: CommandModule<{}, ConfigArgs> = {
       .command(
         'get <key>',
         'Get a config value',
-        (y) => y.positional('key', { type: 'string', description: 'Config key (e.g. "aiDir", "tools")', demandOption: true }),
-        async (argv) => {
-          try {
-            const projectRoot = (await findProjectRoot()) || process.cwd()
-            const config = await readConfig(projectRoot)
-            if (!config) { logger.error('No .dotai.json found. Run `dotai init` first.'); process.exit(1); return }
+        (y) =>
+          y.positional('key', {
+            type: 'string',
+            description: 'Config key (e.g. "aiDir", "tools", "linkMode")',
+            demandOption: true,
+          }),
+        withProject<any>('Config get', async ({ config }, argv) => {
+          const key = argv.key as string
+          const value = (config as unknown as Record<string, unknown>)[key]
 
-            const key = argv.key as string
-            const value = (config as unknown as Record<string, unknown>)[key]
-
-            if (value === undefined) {
-              logger.warn(`Key '${key}' not found in .dotai.json`)
-              logger.dim(`Available keys: ${Object.keys(config).join(', ')}`)
-            } else {
-              console.log(typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value))
-            }
-          } catch (err: unknown) {
-            logger.error(`Config get failed: ${err instanceof Error ? err.message : String(err)}`)
+          if (value === undefined) {
+            logger.warn(`Key '${key}' not found in .dotai.json`)
+            logger.dim(`Available keys: ${Object.keys(config).join(', ')}`)
             process.exit(1)
           }
-        }
+
+          console.log(typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value))
+        })
       )
       .command(
         'set <key> <value>',
-        'Set a config value',
+        'Set a config value (aiDir safely relocates and re-links)',
         (y) =>
-          y.positional('key', { type: 'string', description: 'Config key', demandOption: true })
-           .positional('value', { type: 'string', description: 'Value to set', demandOption: true }),
-        async (argv) => {
-          try {
-            const projectRoot = (await findProjectRoot()) || process.cwd()
-            const config = await readConfig(projectRoot)
-            if (!config) { logger.error('No .dotai.json found. Run `dotai init` first.'); process.exit(1); return }
+          y
+            .positional('key', { type: 'string', description: 'Config key', demandOption: true })
+            .positional('value', { type: 'string', description: 'Value to set', demandOption: true }),
+        withProject<any>('Config set', async ({ projectRoot, config }, argv) => {
+          const key = argv.key as string
+          const rawValue = argv.value as string
 
-            const key = argv.key as string
-            const rawValue = argv.value as string
+          const allowedKeys = ['aiDir', 'gitignore', 'linkMode']
+          if (!allowedKeys.includes(key)) {
+            logger.error(`Cannot set '${key}'. Allowed keys: ${allowedKeys.join(', ')}`)
+            logger.dim('Use `dotai add/remove` for tools, `dotai mcp add/remove` for MCP servers.')
+            process.exit(1)
+          }
 
-            // Allowed keys for direct set
-            const allowedKeys = ['aiDir', 'gitignore']
-            if (!allowedKeys.includes(key)) {
-              logger.error(`Cannot set '${key}'. Allowed keys: ${allowedKeys.join(', ')}`)
-              logger.dim('Use `dotai add/remove` for tools, `dotai mcp add/remove` for MCP servers.')
+          if (key === 'linkMode') {
+            if (!['auto', 'symlink', 'copy'].includes(rawValue)) {
+              logger.error(`Invalid linkMode '${rawValue}'. Must be: auto | symlink | copy`)
               process.exit(1)
+            }
+            config.linkMode = rawValue as 'auto' | 'symlink' | 'copy'
+            await writeConfig(projectRoot, config)
+            logger.success(`Set linkMode = "${rawValue}"`)
+            logger.dim('Run `dotai link --force` to re-create links with the new mode.')
+            return
+          }
+
+          if (key === 'gitignore') {
+            if (rawValue !== 'true' && rawValue !== 'false') {
+              logger.error(`Invalid boolean value for gitignore: '${rawValue}' (use true or false)`)
+              process.exit(1)
+            }
+            config.gitignore = rawValue === 'true'
+            await writeConfig(projectRoot, config)
+            logger.success(`Set gitignore = ${config.gitignore}`)
+            return
+          }
+
+          if (key === 'aiDir') {
+            const newAiDir = rawValue.trim()
+            if (!newAiDir || newAiDir.includes('..') || newAiDir.startsWith('/') || newAiDir.startsWith('\\')) {
+              logger.error(`Invalid aiDir '${rawValue}': must be a relative directory name inside the project`)
+              process.exit(1)
+            }
+            if (newAiDir === config.aiDir) {
+              logger.dim(`aiDir is already "${newAiDir}".`)
               return
             }
 
-            // Parse value
-            let value: unknown = rawValue
-            if (rawValue === 'true') value = true
-            else if (rawValue === 'false') value = false
-            else if (/^\d+$/.test(rawValue)) value = parseInt(rawValue, 10)
+            const oldPath = join(projectRoot, config.aiDir)
+            const newPath = join(projectRoot, newAiDir)
+            if (await pathExists(newPath)) {
+              logger.error(`Target directory '${newAiDir}' already exists.`)
+              process.exit(1)
+            }
 
-            ;(config as unknown as Record<string, unknown>)[key] = value
+            const mode = config.linkMode || 'auto'
+
+            // 1. Unlink old paths cleanly
+            const oldPlan = planLinks(projectRoot, config)
+            await applyUnlinkPlan(oldPlan, { restore: false, mode })
+
+            // 2. Move directory if it exists
+            if (await pathExists(oldPath)) {
+              await rename(oldPath, newPath)
+              logger.success(`Moved ${config.aiDir}/ → ${newAiDir}/`)
+            }
+
+            // 3. Update config and re-link
+            config.aiDir = newAiDir
             await writeConfig(projectRoot, config)
-            logger.success(`Set ${key} = ${JSON.stringify(value)}`)
-          } catch (err: unknown) {
-            logger.error(`Config set failed: ${err instanceof Error ? err.message : String(err)}`)
-            process.exit(1)
+
+            const newPlan = planLinks(projectRoot, config)
+            await applyLinkPlan(newPlan, { force: true, backup: false, mode })
+            logger.success(`Set aiDir = "${newAiDir}" and updated all links`)
           }
-        }
+        })
       )
       .command(
         'show',
         'Show the full .dotai.json configuration',
         (y) => y,
-        async () => {
-          try {
-            const projectRoot = (await findProjectRoot()) || process.cwd()
-            const config = await readConfig(projectRoot)
-            if (!config) { logger.error('No .dotai.json found. Run `dotai init` first.'); process.exit(1); return }
-
+        withProject<any>('Config show', async ({ config }, argv) => {
+          if (!argv.json) {
             logger.title('dotai configuration')
             logger.newline()
-            console.log(JSON.stringify(config, null, 2))
-          } catch (err: unknown) {
-            logger.error(`Config show failed: ${err instanceof Error ? err.message : String(err)}`)
-            process.exit(1)
           }
-        }
+          console.log(JSON.stringify(config, null, 2))
+        })
       )
       .demandCommand(1, 'Specify a subcommand. Run `dotai config --help` for usage.')
       .strict(),
